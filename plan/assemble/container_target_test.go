@@ -199,7 +199,9 @@ func TestContainerBindingRefusesOtherAndRunningContainers(t *testing.T) {
 
 func TestContainerRendering(t *testing.T) {
 	kit := &Kit{Dir: "/kit", config: pyjson.New().
-		Set("work", "${LOCAL}/work").Set("name", "Golden Gate").Set("size_bytes", int64(1))}
+		Set("work", "${LOCAL}/work").Set("name", "Golden Gate").Set("size_bytes", int64(1)).
+		// a legacy kit may still name the image it was staged for; the rendering replaces it
+		Set("image", "${LOCAL}/target.img")}
 	c, err := kit.Render(Rendering{Local: "/local", Container: "disk5",
 		ConfirmContainer: "disk5", ESPPartition: "disk0s1"})
 	must(t, err)

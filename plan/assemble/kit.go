@@ -94,6 +94,12 @@ func (k *Kit) Render(r Rendering) (*Config, error) {
 	if r.NoCryptexCache {
 		config.Del("cryptex_cache")
 	}
+	// A legacy kit's configuration may still name the target it was staged for; the rendering names the one
+	// target of this run, so no other target's keys survive into it.
+	for _, key := range []string{"image", "disk", "confirm_disk", "disk_policy", "disk_identity",
+		"container", "confirm_container", "esp_partition", "finish"} {
+		config.Del(key)
+	}
 	switch {
 	case r.Container != "":
 		if r.Disk != "" {

@@ -1,42 +1,115 @@
-// Command hao-assemble puts macOS 27 together from a staged kit into an image file, LOCAL/target.img.
+// Command hao-assemble puts macOS 27 together from a staged kit into an image file, LOCAL/target.img, or into a
+// dedicated APFS container beside the running system.
 //
 //	hao-assemble -volgroup PROGRAM [-finish KINDS] [-no-cryptex-cache] KIT LOCAL
+//	hao-assemble -volgroup PROGRAM -container diskN -confirm-container diskN -esp diskNsM KIT LOCAL
 //
 // KIT is the staged folder with its file list, checked before staging and building.
-// LOCAL is new or empty. Nothing but the new image file is written to as a disk.
+// LOCAL is new or empty. Without -container, nothing but the new image file is written to as a disk. With it, the
+// named container (which must hold no system of its own) is assembled into and the disk's existing ESP is kept:
+// nothing is erased and no partition table is rewritten.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/lythka/hao/core/work"
+	_ "github.com/lythka/hao/internal/register"
 	"github.com/lythka/hao/plan/assemble"
 	"github.com/lythka/hao/plan/jobs"
-	_ "github.com/lythka/hao/internal/register"
 )
 
 func main() { os.Exit(run()) }
 
-func run() int {
-	volgroup := flag.String("volgroup", "", "our program that groups System and Data (release/build/build volgroup)")
-	finish := flag.String("finish", "", "what is left to the target: firmlinks,snapshot")
-	noCache := flag.Bool("no-cryptex-cache", false, "neither reuse nor store sealed cryptex images")
-	flag.Parse()
-	if flag.NArg() != 2 {
-		flag.Usage()
-		return 2
+// options is one hao-assemble invocation, parsed and checked before anything is read or written.
+type options struct {
+	volgroup string
+	finish   string
+	noCache  bool
+	// container is a dedicated APFS container beside the running system ("disk5"); esp is the existing ESP
+	// partition on its disk ("disk0s1"). Empty container: the image LOCAL/target.img, as before.
+	container string
+	esp       string
+	kit       string
+	local     string
+}
+
+var (
+	containerName = regexp.MustCompile(`^disk[0-9]+$`)
+	partitionName = regexp.MustCompile(`^disk[0-9]+s[0-9]+$`)
+)
+
+// bare turns /dev/disk5 and /dev/rdisk5 into disk5, as the assembler's own Normalize does.
+func bare(name string) string {
+	if s, ok := strings.CutPrefix(name, "/dev/r"); ok {
+		return s
 	}
-	dir, err1 := filepath.Abs(flag.Arg(0))
-	local, err2 := filepath.Abs(flag.Arg(1))
-	program, err3 := filepath.Abs(*volgroup)
+	return strings.TrimPrefix(name, "/dev/")
+}
+
+// parseOptions reads ARGS. A container target needs its name typed again as confirmation and the existing ESP
+// named; a confirmation or ESP without a container, and finish steps with a container, are refused here, before
+// the kit is even read.
+func parseOptions(args []string, output io.Writer) (*options, error) {
+	fs := flag.NewFlagSet("hao-assemble", flag.ContinueOnError)
+	fs.SetOutput(output)
+	o := &options{}
+	confirm := fs.String("confirm-container", "", "the container's name once more, as confirmation")
+	fs.StringVar(&o.volgroup, "volgroup", "", "our program that groups System and Data (release/build/build volgroup)")
+	fs.StringVar(&o.finish, "finish", "", "what is left to the target: firmlinks,snapshot (image only)")
+	fs.BoolVar(&o.noCache, "no-cryptex-cache", false, "neither reuse nor store sealed cryptex images")
+	fs.StringVar(&o.container, "container", "", "a dedicated APFS container beside the running system (diskN) to assemble into, instead of LOCAL/target.img")
+	fs.StringVar(&o.esp, "esp", "", "the existing ESP partition on the container's disk (diskNsM); it is kept, not overwritten")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if fs.NArg() != 2 {
+		fs.Usage()
+		return nil, errors.New("hao-assemble KIT LOCAL")
+	}
+	o.kit, o.local = fs.Arg(0), fs.Arg(1)
+	o.container, o.esp = bare(o.container), bare(o.esp)
+	switch {
+	case o.container == "":
+		if *confirm != "" || o.esp != "" {
+			return nil, errors.New("a container confirmation or ESP partition needs a container")
+		}
+	case !containerName.MatchString(o.container):
+		return nil, fmt.Errorf("container %q: a whole APFS container, diskN", o.container)
+	case bare(*confirm) != o.container:
+		return nil, fmt.Errorf("not confirmed: -confirm-container must be %s", o.container)
+	case o.esp == "":
+		return nil, errors.New("a container target needs the existing ESP partition named with -esp")
+	case !partitionName.MatchString(o.esp):
+		return nil, fmt.Errorf("ESP %q: a partition, diskNsM", o.esp)
+	case o.finish != "":
+		return nil, errors.New("finish steps are for an image file: an assembly onto a container finishes there")
+	}
+	return o, nil
+}
+
+func run() int {
+	o, err := parseOptions(os.Args[1:], os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 2
+		}
+		return fail(err)
+	}
+	dir, err1 := filepath.Abs(o.kit)
+	local, err2 := filepath.Abs(o.local)
+	program, err3 := filepath.Abs(o.volgroup)
 	for _, err := range []error{err1, err2, err3} {
 		if err != nil {
 			return fail(err)
@@ -62,9 +135,12 @@ func run() int {
 	})); err != nil {
 		return fail(err)
 	}
-	r := assemble.Rendering{Local: made.Dir, NoCryptexCache: *noCache}
-	if *finish != "" {
-		r.Finish = strings.Split(*finish, ",")
+	r := assemble.Rendering{Local: made.Dir, NoCryptexCache: o.noCache}
+	if o.container != "" {
+		r.Container, r.ConfirmContainer, r.ESPPartition = o.container, o.container, o.esp
+	}
+	if o.finish != "" {
+		r.Finish = strings.Split(o.finish, ",")
 	}
 	config, err := kit.Render(r)
 	if err == nil {
