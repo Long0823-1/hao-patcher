@@ -10,9 +10,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lythka/hao/plan/sys"
 	"github.com/lythka/hao/core/pyjson"
 	"github.com/lythka/hao/disk/vol"
+	"github.com/lythka/hao/plan/sys"
 )
 
 // The relocatable kit (release/kit.py): KIT/kit.json holds the assembler's configuration with two placeholders instead
@@ -67,7 +67,12 @@ type Rendering struct {
 	// Disk is the whole disk to erase ("disk0"); empty: the raw image LOCAL/target.img.
 	Disk        string
 	ConfirmDisk string // the disk's name once more, as the person typed it
-	Policy      engine.Policy
+	// Container is a dedicated APFS container beside the running system ("disk5"); ESPPartition is the
+	// existing ESP partition on its disk ("disk0s1"). Mutually exclusive with Disk.
+	Container        string
+	ConfirmContainer string
+	ESPPartition     string
+	Policy           engine.Policy
 	// Identity is the disk as it was when the person confirmed it.
 	Identity *engine.Identity
 	// NoCryptexCache drops the kit's cryptex cache: an assembly nobody collects would only write the sealed images into
@@ -90,6 +95,23 @@ func (k *Kit) Render(r Rendering) (*Config, error) {
 		config.Del("cryptex_cache")
 	}
 	switch {
+	case r.Container != "":
+		if r.Disk != "" {
+			return nil, errors.New("a container target and a disk target are different targets; name one")
+		}
+		if r.ConfirmContainer == "" {
+			return nil, errors.New("a container target needs the container's name again as its confirmation")
+		}
+		if r.ESPPartition == "" {
+			return nil, errors.New("a container target needs the existing ESP partition named")
+		}
+		if r.Identity != nil {
+			return nil, errors.New("a disk identity needs a disk")
+		}
+		config.Set("container", r.Container).Set("confirm_container", r.ConfirmContainer).
+			Set("esp_partition", r.ESPPartition)
+	case r.ConfirmContainer != "" || r.ESPPartition != "":
+		return nil, errors.New("a container confirmation or ESP partition needs a container")
 	case r.Disk != "":
 		if r.ConfirmDisk == "" {
 			return nil, errors.New("a disk target needs the disk's name again as its confirmation")
@@ -111,8 +133,8 @@ func (k *Kit) Render(r Rendering) (*Config, error) {
 		config.Set("image", local+"/target.img")
 	}
 	if len(r.Finish) > 0 {
-		if r.Disk != "" {
-			return nil, errors.New("finish steps are for an image file: an assembly onto a disk finishes there")
+		if r.Disk != "" || r.Container != "" {
+			return nil, errors.New("finish steps are for an image file: an assembly onto a disk or container finishes there")
 		}
 		config.Set("finish", toList(r.Finish))
 	}
@@ -217,38 +239,41 @@ type Config struct {
 	kitDir string // the directory checked when building from ReadKit.Render
 	raw    *pyjson.Object
 
-	Work           string            `json:"work"`
-	Image          string            `json:"image"`
-	Disk           string            `json:"disk"`
-	ConfirmDisk    string            `json:"confirm_disk"`
-	DiskPolicy     string            `json:"disk_policy"`
-	SizeBytes      int64             `json:"size_bytes"`
-	Name   string `json:"name"`
-	Python string `json:"python"`
-	Payload        string            `json:"payload"`
-	Kernel         string            `json:"kernel"`
-	KDK            string            `json:"kdk"`
-	FL             string            `json:"fl"`
-	VolGroup       string            `json:"volgroup,omitempty"`
-	DonorTool      string            `json:"donor_tool"`
-	Donors         map[string]string `json:"donors"`
-	ESP            string            `json:"esp"`
-	Hardware       *Hardware         `json:"hardware"`
-	Hooks          []Hook            `json:"hooks"`
-	Posts          []Post            `json:"posts"`
-	Environment    map[string]string `json:"environment"`
-	Overlays       *Overlays         `json:"overlays"`
-	Schema3        *Schema3Config    `json:"schema3,omitempty"`
-	CryptexCache    string            `json:"cryptex_cache"`
-	CacheFamily     string            `json:"cache_family"`
-	CacheHook       string            `json:"cache_rebuild_hook"`
-	AOTWorkerPath   string            `json:"aot_worker,omitempty"`
-	AOTWorkerSHA256 string            `json:"aot_worker_sha256,omitempty"`
-	AOTCPU          string            `json:"aot_cpu,omitempty"`
-	Declared        string            `json:"declared"`
-	CopyInventory  string            `json:"copy_inventory"`
-	CopySHA256     string            `json:"copy_image_sha256"`
-	Finish         []string          `json:"finish"`
+	Work             string            `json:"work"`
+	Image            string            `json:"image"`
+	Disk             string            `json:"disk"`
+	ConfirmDisk      string            `json:"confirm_disk"`
+	Container        string            `json:"container"`
+	ConfirmContainer string            `json:"confirm_container"`
+	ESPPartition     string            `json:"esp_partition"`
+	DiskPolicy       string            `json:"disk_policy"`
+	SizeBytes        int64             `json:"size_bytes"`
+	Name             string            `json:"name"`
+	Python           string            `json:"python"`
+	Payload          string            `json:"payload"`
+	Kernel           string            `json:"kernel"`
+	KDK              string            `json:"kdk"`
+	FL               string            `json:"fl"`
+	VolGroup         string            `json:"volgroup,omitempty"`
+	DonorTool        string            `json:"donor_tool"`
+	Donors           map[string]string `json:"donors"`
+	ESP              string            `json:"esp"`
+	Hardware         *Hardware         `json:"hardware"`
+	Hooks            []Hook            `json:"hooks"`
+	Posts            []Post            `json:"posts"`
+	Environment      map[string]string `json:"environment"`
+	Overlays         *Overlays         `json:"overlays"`
+	Schema3          *Schema3Config    `json:"schema3,omitempty"`
+	CryptexCache     string            `json:"cryptex_cache"`
+	CacheFamily      string            `json:"cache_family"`
+	CacheHook        string            `json:"cache_rebuild_hook"`
+	AOTWorkerPath    string            `json:"aot_worker,omitempty"`
+	AOTWorkerSHA256  string            `json:"aot_worker_sha256,omitempty"`
+	AOTCPU           string            `json:"aot_cpu,omitempty"`
+	Declared         string            `json:"declared"`
+	CopyInventory    string            `json:"copy_inventory"`
+	CopySHA256       string            `json:"copy_image_sha256"`
+	Finish           []string          `json:"finish"`
 
 	Identity   *engine.Identity `json:"-"`
 	donorOrder []string

@@ -13,8 +13,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/lythka/hao/plan/sys"
 	"github.com/lythka/hao/core/pyjson"
+	"github.com/lythka/hao/plan/sys"
 )
 
 // tools is how a Target asks and changes macOS: through the assembler, so every command is recorded.
@@ -31,10 +31,10 @@ func (h asHost) Run(ctx context.Context, argv ...string) ([]byte, error) {
 	return h.t.read(ctx, argv...)
 }
 
-// Target is what the layers are written to: everything that differs between a raw image file and a whole disk. The
-// assembler never names a device or a mount point itself.
+// Target is what the layers are written to: everything that differs between a raw image file, a whole disk and a
+// dedicated APFS container beside the running system. The assembler never names a device or a mount point itself.
 type Target interface {
-	// Kind is "image" or "disk".
+	// Kind is "image", "disk" or "container".
 	Kind() string
 	// prepare makes the target ready to be partitioned: a new image attached, or a disk accepted and unmounted.
 	prepare(ctx context.Context, t tools) error
@@ -50,21 +50,42 @@ type Target interface {
 	release(ctx context.Context, t tools) error
 	// record is build.json's "target"; nil for an image, whose record has none.
 	record() *pyjson.Object
+	// partition makes the GPT/APFS layout; a container target's layout already exists, so it does nothing.
+	partition(ctx context.Context, t tools, name string) error
+	// espDevice is the ESP partition, store the APFS container's physical store partition.
+	espDevice() string
+	store() string
+	// keepESP: the ESP is an existing OpenCore ESP that bootstrap must not copy the kit ESP over.
+	keepESP() bool
 }
 
-// partition makes one GPT: s1 the ESP diskutil adds, s2 the APFS container with its first volume.
-func partition(ctx context.Context, t tools, target Target, name string) error {
+// partitionDisk makes one GPT: s1 the ESP diskutil adds, s2 the APFS container with its first volume.
+func partitionDisk(ctx context.Context, t tools, target Target, name string) error {
 	return t.run(ctx, "diskutil", "partitionDisk", target.whole(), "GPT", "APFS", name, "100%")
 }
 
-func espDevice(t Target) string { return t.whole() + "s1" }
+func partition(ctx context.Context, t tools, target Target, name string) error {
+	return target.partition(ctx, t, name)
+}
 
-func storeOf(t Target) string { return strings.TrimPrefix(t.whole(), "/dev/") + "s2" }
+func espDevice(t Target) string { return t.espDevice() }
 
-// targetFor is the configuration's target: exactly one of image and disk.
+func storeOf(t Target) string { return t.store() }
+
+// targetFor is the configuration's target: exactly one of image, disk and container.
 func targetFor(c *Config) (Target, error) {
-	if (c.Image != "") == (c.Disk != "") {
-		return nil, errors.New("configuration must name exactly one target: image or disk")
+	named := 0
+	for _, v := range []string{c.Image, c.Disk, c.Container} {
+		if v != "" {
+			named++
+		}
+	}
+	if named != 1 {
+		return nil, errors.New("configuration must name exactly one target: image, disk or container")
+	}
+	if c.Container != "" {
+		return &containerTarget{name: engine.Normalize(c.Container), esp: engine.Normalize(c.ESPPartition),
+			minimum: c.SizeBytes, confirm: c.ConfirmContainer, sources: c.sources()}, nil
 	}
 	if c.Disk == "" {
 		return &imageTarget{image: c.Image, size: c.SizeBytes}, nil
@@ -98,7 +119,13 @@ func diskNumber(dev string) int {
 	return n
 }
 
-func (i *imageTarget) Kind() string           { return "image" }
+func (i *imageTarget) Kind() string { return "image" }
+func (i *imageTarget) partition(ctx context.Context, t tools, name string) error {
+	return partitionDisk(ctx, t, i, name)
+}
+func (i *imageTarget) espDevice() string      { return i.dev + "s1" }
+func (i *imageTarget) store() string          { return strings.TrimPrefix(i.dev, "/dev/") + "s2" }
+func (i *imageTarget) keepESP() bool          { return false }
 func (i *imageTarget) whole() string          { return i.dev }
 func (i *imageTarget) binding() string        { return i.image }
 func (i *imageTarget) attached() string       { return i.dev }
@@ -191,10 +218,16 @@ type diskTarget struct {
 	accepted string
 }
 
-func (d *diskTarget) Kind() string     { return "disk" }
-func (d *diskTarget) whole() string    { return d.accepted }
-func (d *diskTarget) binding() string  { return d.accepted }
-func (d *diskTarget) attached() string { return "" }
+func (d *diskTarget) Kind() string { return "disk" }
+func (d *diskTarget) partition(ctx context.Context, t tools, name string) error {
+	return partitionDisk(ctx, t, d, name)
+}
+func (d *diskTarget) espDevice() string { return d.accepted + "s1" }
+func (d *diskTarget) store() string     { return strings.TrimPrefix(d.accepted, "/dev/") + "s2" }
+func (d *diskTarget) keepESP() bool     { return false }
+func (d *diskTarget) whole() string     { return d.accepted }
+func (d *diskTarget) binding() string   { return d.accepted }
+func (d *diskTarget) attached() string  { return "" }
 
 func (d *diskTarget) release(context.Context, tools) error { return nil }
 
@@ -261,3 +294,189 @@ func (d *diskTarget) prepare(ctx context.Context, t tools) error {
 
 // adopt makes the same checks and unmounts as prepare. The erase is partition's, which a resumed run does not call.
 func (d *diskTarget) adopt(ctx context.Context, t tools) error { return d.prepare(ctx, t) }
+
+// containerTarget is an existing APFS container on a disk that also holds the running system: a dedicated partition
+// beside Tahoe (GoldenGate Patcher). partition is a no-op (the caller created the container), nothing outside the
+// container is erased or unmounted, and the ESP is the disk's existing one (keepESP: bootstrap does not copy the
+// kit ESP over it; the caller backs the ESP up before assembly and merges the two OpenCore configurations after).
+// prepare refuses unless the container is explicitly confirmed, is not the running system's container, holds no
+// existing OS volume group, and its store and the ESP are partitions of the same physical disk. Work folders may
+// live on the running system; they may not live in the target container.
+type containerTarget struct {
+	name      string // disk5, the synthesized APFS container
+	esp       string // disk0s1, the existing ESP partition
+	minimum   int64
+	confirm   string
+	sources   []string
+	storePart string
+	accepted  string // /dev/disk0, the physical whole disk, once accepted
+}
+
+var (
+	containerName = regexp.MustCompile(`^disk[0-9]+$`)
+	partitionName = regexp.MustCompile(`^(disk[0-9]+)s[0-9]+$`)
+	osRoles       = []string{"System", "Data", "Preboot", "Recovery", "VM"}
+)
+
+func (c *containerTarget) Kind() string     { return "container" }
+func (c *containerTarget) whole() string    { return c.accepted }
+func (c *containerTarget) binding() string  { return "apfs-container:" + c.name }
+func (c *containerTarget) attached() string { return "" }
+func (c *containerTarget) espDevice() string {
+	return "/dev/" + c.esp
+}
+func (c *containerTarget) store() string { return c.storePart }
+func (c *containerTarget) keepESP() bool { return true }
+func (c *containerTarget) release(context.Context, tools) error {
+	return nil
+}
+func (c *containerTarget) partition(context.Context, tools, string) error {
+	return nil // the dedicated container already exists; never partitionDisk a disk holding the running system
+}
+func (c *containerTarget) record() *pyjson.Object {
+	return pyjson.New().Set("kind", "container").Set("container", "/dev/"+c.name).Set("esp", "/dev/"+c.esp).
+		Set("minimum_bytes", c.minimum).Set("accepted", c.accepted != "")
+}
+
+func (c *containerTarget) listing(ctx context.Context, t tools) (engine.Dict, error) {
+	list, err := t.plist(ctx, "diskutil", "apfs", "list", "-plist")
+	if err != nil {
+		return nil, err
+	}
+	var found []engine.Dict
+	for _, row := range list.List("Containers") {
+		if r := engine.AsDict(row); r.Str("ContainerReference") == c.name {
+			found = append(found, r)
+		}
+	}
+	if len(found) != 1 {
+		return nil, fmt.Errorf("no such APFS container (or ambiguous)")
+	}
+	return found[0], nil
+}
+
+// refusal is the first reason this container may not be assembled into, or "". Reads only.
+func (c *containerTarget) refusal(ctx context.Context, t tools, resume bool) string {
+	if !containerName.MatchString(c.name) {
+		return "not an APFS container name (diskN)"
+	}
+	if !partitionName.MatchString(c.esp) {
+		return "ESP is not a partition name (diskNsM)"
+	}
+	if c.confirm != c.name {
+		return "not confirmed: confirm_container must be " + c.name
+	}
+	listing, err := c.listing(ctx, t)
+	if err != nil {
+		return "no such APFS container (or ambiguous)"
+	}
+	running, err := t.plist(ctx, "diskutil", "info", "-plist", "/")
+	if err != nil {
+		return "diskutil cannot identify the running system"
+	}
+	if running.Str("APFSContainerReference") == c.name {
+		return "holds the running system"
+	}
+	stores := listing.List("PhysicalStores")
+	if len(stores) != 1 {
+		return "expected one physical store"
+	}
+	store := engine.AsDict(stores[0]).Str("DeviceIdentifier")
+	m := partitionName.FindStringSubmatch(store)
+	if m == nil {
+		return "physical store is not a partition"
+	}
+	if !strings.HasPrefix(c.esp, m[1]+"s") {
+		return "ESP is not on the container's disk"
+	}
+	if c.esp == store {
+		return "ESP is the container's store partition"
+	}
+	espInfo, err := t.plist(ctx, "diskutil", "info", "-plist", c.esp)
+	if err != nil {
+		return "diskutil cannot identify the ESP"
+	}
+	if content := espInfo.Str("Content"); content != "EFI" && content != "Microsoft Basic Data" &&
+		espInfo.Str("FilesystemType") != "msdos" && espInfo.Str("FilesystemType") != "vfat" {
+		return "ESP partition is not an EFI/FAT partition"
+	}
+	info, err := t.plist(ctx, "diskutil", "info", "-plist", c.name)
+	if err != nil {
+		return "diskutil cannot identify the container"
+	}
+	size := info.Int("TotalSize")
+	if size == 0 {
+		size = info.Int("Size")
+	}
+	if size == 0 {
+		size = listing.Int("CapacityCeiling")
+	}
+	if size < c.minimum {
+		return fmt.Sprintf("too small: %d bytes, the build needs %d", size, c.minimum)
+	}
+	volumes := listing.List("Volumes")
+	if !resume {
+		if len(volumes) != 1 {
+			return fmt.Sprintf("container must hold exactly one placeholder volume, holds %d", len(volumes))
+		}
+		for _, role := range engine.AsDict(volumes[0]).List("Roles") {
+			if s, ok := role.(string); ok && slices.Contains(osRoles, s) {
+				return "container already holds an OS volume (" + s + ")"
+			}
+		}
+	}
+	for _, v := range volumes {
+		if engine.AsDict(v).Str("DeviceIdentifier") == running.Str("DeviceIdentifier") {
+			return "holds the running system"
+		}
+	}
+	if len(c.sources) > 0 {
+		names := []string{c.name}
+		for _, v := range volumes {
+			names = append(names, engine.AsDict(v).Str("DeviceIdentifier"))
+		}
+		out, err := t.read(ctx, append([]string{"df", "-P"}, c.sources...)...)
+		if err != nil {
+			return "diskutil cannot identify the work folders"
+		}
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if strings.HasPrefix(line, "/dev/") && engine.OnDisk(strings.Fields(line)[0], names...) {
+				return "holds the build's own work folder or inputs"
+			}
+		}
+	}
+	c.storePart = store
+	return ""
+}
+
+func (c *containerTarget) refused(why string) error {
+	return fmt.Errorf("/dev/%s: %s; refusing", c.name, why)
+}
+
+func (c *containerTarget) prepare(ctx context.Context, t tools) error {
+	if why := c.refusal(ctx, t, false); why != "" {
+		return c.refused(why)
+	}
+	// Unmount only this container's placeholder; the running system and everything else stay mounted.
+	listing, err := c.listing(ctx, t)
+	if err != nil {
+		return c.refused("no such APFS container (or ambiguous)")
+	}
+	for _, v := range listing.List("Volumes") {
+		_ = t.run(ctx, "diskutil", "unmount", engine.AsDict(v).Str("DeviceIdentifier"))
+	}
+	if why := c.refusal(ctx, t, false); why != "" { // again, right before the layout uses it
+		return c.refused(why)
+	}
+	c.accepted = "/dev/" + partitionName.FindStringSubmatch(c.storePart)[1]
+	return nil
+}
+
+// adopt takes a failed run's container: the same checks, minus the placeholder rule (its volumes are the run's own).
+func (c *containerTarget) adopt(ctx context.Context, t tools) error {
+	if why := c.refusal(ctx, t, true); why != "" {
+		return c.refused(why)
+	}
+	c.accepted = "/dev/" + partitionName.FindStringSubmatch(c.storePart)[1]
+	return nil
+}

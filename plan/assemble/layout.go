@@ -21,10 +21,10 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
-	"github.com/lythka/hao/plan/sys"
-	"github.com/lythka/hao/core/work"
 	"github.com/lythka/hao/core/pyjson"
+	"github.com/lythka/hao/core/work"
 	"github.com/lythka/hao/disk/vol"
+	"github.com/lythka/hao/plan/sys"
 )
 
 // The first three layers: the partition map and the System volume, the macOS 27 System copied into it while it is the only
@@ -37,7 +37,8 @@ func init() {
 	layerFuncs["group-volumes"] = (*assembler).groupVolumes
 }
 
-// create erases the target and leaves one APFS container with the System volume, mounted.
+// create prepares the target (erasing it, unless it is a dedicated container beside the running system) and leaves
+// one APFS container with the System volume, mounted.
 func (a *assembler) create(ctx context.Context, _ *work.Report) error {
 	if err := a.target.prepare(ctx, a.cmd); err != nil {
 		return err
@@ -100,9 +101,56 @@ func (s topologyState) equal(o topologyState) bool {
 
 // boundContainer binds a change to CONTAINER on the build's target, never the running system: for an image, the container
 // and its one store are devices of that very file, attached writable exactly once; for a disk, the store is a partition
-// of that physical whole disk and the running system has no store on it. It returns the container as diskutil lists it.
+// of that physical whole disk and the running system has no store on it; for a container target, CONTAINER is exactly
+// the named container beside the running system (same physical disk is the point), never the running container or
+// its store. It returns the container as diskutil lists it.
 func (a *assembler) boundContainer(ctx context.Context, container string) (engine.Dict, error) {
 	binding := a.target.binding()
+	if a.target.Kind() == "container" {
+		if binding != "apfs-container:"+container {
+			return nil, errors.New("container does not match the explicit target")
+		}
+		running, err := a.cmd.plist(ctx, "diskutil", "info", "-plist", "/")
+		if err != nil {
+			return nil, err
+		}
+		if container == running.Str("APFSContainerReference") {
+			return nil, errors.New("refusing the running system container")
+		}
+		list, err := a.cmd.plist(ctx, "diskutil", "apfs", "list", "-plist", container)
+		if err != nil {
+			return nil, err
+		}
+		if len(list.List("Containers")) != 1 {
+			return nil, errors.New("ambiguous container")
+		}
+		listing := engine.AsDict(list.List("Containers")[0])
+		if listing.Str("ContainerReference") != container {
+			return nil, errors.New("container identity changed")
+		}
+		stores := listing.List("PhysicalStores")
+		if len(stores) != 1 {
+			return nil, errors.New("expected one physical store")
+		}
+		store := engine.AsDict(stores[0]).Str("DeviceIdentifier")
+		if !partitionName.MatchString(store) {
+			return nil, errors.New("physical store is not a partition")
+		}
+		if c := running.Str("APFSContainerReference"); c != "" {
+			own, err := a.cmd.plist(ctx, "diskutil", "apfs", "list", "-plist", c)
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range own.List("Containers") {
+				for _, st := range engine.AsDict(row).List("PhysicalStores") {
+					if engine.AsDict(st).Str("DeviceIdentifier") == store {
+						return nil, errors.New("refusing the running system store")
+					}
+				}
+			}
+		}
+		return listing, nil
+	}
 	disk := ""
 	if a.target.Kind() == "disk" {
 		disk = strings.TrimPrefix(binding, "/dev/")
