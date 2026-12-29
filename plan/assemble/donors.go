@@ -936,7 +936,12 @@ func (a *assembler) bootstrap(ctx context.Context, rep *work.Report) error {
 		ID: "boot:esp", Outputs: []string{"vol:esp"}, CPU: 2, Disk: jobs.DiskMed, Weight: 2.5,
 		Run: func(ctx context.Context, _ jobs.Budget) error {
 			rep.Item("OpenCore")
-			if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.config.ESP, a.mounts["esp"])...); err != nil {
+			if a.target.keepESP() {
+				// Container target: the ESP is the disk's existing OpenCore ESP. Copying the kit ESP over it
+				// would break the running system's boot path; the caller backed it up before assembly and
+				// merges the two configurations afterwards. Posts still add what Golden Gate needs.
+				a.cmd.say("ESP merge mode: keeping the existing ESP, not copying the kit ESP")
+			} else if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.config.ESP, a.mounts["esp"])...); err != nil {
 				return err
 			}
 			esp, err := a.root(ctx, "esp")
