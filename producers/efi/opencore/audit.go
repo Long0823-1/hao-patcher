@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"howett.net/plist"
@@ -180,6 +181,30 @@ var embeddedReasons []byte
 //go:embed data/kext-provenance.json
 var embeddedProvenance []byte
 
+// apfsOnlyScanPolicy reports whether KEY is a Misc.Security ScanPolicy in the
+// picker-narrowing standard's APFS-only shape: OC_SCAN_FILE_SYSTEM_LOCK and
+// OC_SCAN_DEVICE_LOCK set, OC_SCAN_ALLOW_FS_APFS allowed, and the HFS, ESP,
+// NTFS and EXT filesystem bits cleared. Device bits are the running system's
+// own and stay as they are, so they are not part of the shape.
+func apfsOnlyScanPolicy(key string) bool {
+	value, ok := strings.CutPrefix(key, "security:ScanPolicy=")
+	if !ok {
+		return false
+	}
+	policy, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return false
+	}
+	const (
+		fsLock     = 0x00000001
+		deviceLock = 0x00000002
+		allowAPFS  = 0x00000100
+		allowOther = 0x00000200 | 0x00000400 | 0x00000800 | 0x00001000 // HFS, ESP, NTFS, EXT
+	)
+	return policy&(fsLock|deviceLock|allowAPFS) == fsLock|deviceLock|allowAPFS &&
+		policy&allowOther == 0
+}
+
 // Audit checks every configured choice and every enabled third-party kext against the recipe and target pins.
 func Audit(ctx context.Context, esp, recipe *os.Root, target []byte) error {
 	return AuditWithInherited(ctx, esp, recipe, target, nil)
@@ -264,6 +289,15 @@ func AuditWithInherited(ctx context.Context, esp, recipe *os.Root, target, inher
 			continue
 		}
 		reason, ok := reasons[key]
+		if !ok && apfsOnlyScanPolicy(key) {
+			// The picker-narrowing standard keeps the device types the
+			// running system already scanned, so its APFS-only ScanPolicy
+			// value is machine-dependent and cannot be recorded value by
+			// value; the family reason covers exactly the APFS-only shape
+			// (locks set, APFS allowed, HFS/ESP/NTFS/EXT cleared) and no
+			// other policy.
+			reason, ok = reasons["security:ScanPolicy=APFS-only"]
+		}
 		if !ok || !generic && strings.HasPrefix(reason, "generic image only") {
 			return fmt.Errorf("no applicable recorded reason for %s", key)
 		}
