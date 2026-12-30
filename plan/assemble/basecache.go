@@ -321,7 +321,7 @@ func (a *assembler) restoreBaseCache(ctx context.Context, key string) (bool, err
 		a.cmd.say("base-image cache: clone failed (" + err.Error() + "), running cold build")
 		return false, nil
 	}
-	if err := a.adoptFromDir(ctx, entryDir, false); err != nil {
+	if err := a.adoptFromDir(ctx, entryDir, false, nil); err != nil {
 		// Roll back cleanly so the cold build starts from a pristine state.
 		_ = a.close(context.WithoutCancel(ctx))
 		_ = os.Remove(a.config.Image)
@@ -371,7 +371,7 @@ func (a *assembler) saveBaseCache(ctx context.Context, key string) error {
 		a.cmd.say(fmt.Sprintf("base-image cache SAVED (%s)", key[:12]))
 	}
 	// Re-attach and remount the image before recipes begin.
-	return a.adoptFromDir(ctx, a.work, false)
+	return a.adoptFromDir(ctx, a.work, false, nil)
 }
 
 func (a *assembler) writeBaseCacheEntry(key string) error {

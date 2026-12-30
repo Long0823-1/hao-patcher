@@ -216,6 +216,35 @@ func TestAddDylib(t *testing.T) {
 	}
 }
 
+// The same edit run again over its own result is a no-op, not an error and not a second load command: a resumed
+// assembly re-runs the recipe that stopped over the files it already edited. A reference with other terms, and
+// declaring the edit twice in one spec, are still refused.
+func TestAddAndWeakenDylibAgain(t *testing.T) {
+	in := fixture()
+	add := `{"id":"d","kind":"op","op":"macho.add-dylib","args":{"path":"/usr/lib/hao/libfix.dylib"},"reason":"r"}`
+	out, _, err := spec(t, add, "").Resolve(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, places, err := spec(t, add, "").Resolve(out)
+	if err != nil || !bytes.Equal(again, out) || len(places) != 0 {
+		t.Fatalf("add again: %v, %d places, equal %v", err, len(places), bytes.Equal(again, out))
+	}
+	other := strings.Replace(add, `"path"`, `"weak":true,"path"`, 1)
+	if _, _, err := spec(t, other, "").Resolve(out); err == nil {
+		t.Fatal("a weak reference over a strong one accepted")
+	}
+	weaken := `{"id":"w","kind":"op","op":"macho.weaken-dylib","args":{"path":"/usr/lib/hao/libfix.dylib"},"reason":"r"}`
+	weak, _, err := spec(t, weaken, "").Resolve(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, places, err = spec(t, weaken, "").Resolve(weak)
+	if err != nil || !bytes.Equal(again, weak) || len(places) != 0 {
+		t.Fatalf("weaken again: %v, %d places, equal %v", err, len(places), bytes.Equal(again, weak))
+	}
+}
+
 // applied makes the pack of one patch and applies it with the real reader.
 func applied(t *testing.T, p Patch) ([]byte, patch.Entry) {
 	t.Helper()

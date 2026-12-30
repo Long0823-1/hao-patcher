@@ -213,7 +213,8 @@ func (f *groupFake) Run(_ context.Context, c Call) ([]byte, error) {
 	case has(c.Argv, "diskutil", "info", "-plist"):
 		device := c.Argv[3]
 		for _, v := range f.volumes {
-			if v["DeviceIdentifier"] == device {
+			if v["DeviceIdentifier"] == device || v["APFSVolumeUUID"] == device {
+				device = v["DeviceIdentifier"].(string)
 				row := map[string]any{"DeviceIdentifier": device, "VolumeName": v["Name"],
 					"VolumeUUID": v["APFSVolumeUUID"], "APFSContainerReference": "disk5",
 					"MountPoint": f.mounts[device]}
@@ -447,5 +448,122 @@ func TestResumePointContainerRenumbering(t *testing.T) {
 	if _, err := ResumePoint(config, prior, false); err == nil ||
 		!strings.Contains(err.Error(), "target was image") {
 		t.Fatalf("another target kind: %v", err)
+	}
+}
+
+// recipesPrior is the failed run beside Tahoe that stopped in recipes (golden-gate-userspace): every layer
+// through hardware complete, the kernel recipe complete, uuids.env written, the kernel collections copied out.
+func recipesPrior(t *testing.T, dir string) *Prior {
+	t.Helper()
+	prior := groupPrior(t, dir)
+	steps := []any{}
+	for _, name := range []string{"layout", "golden-system", "group-volumes", "golden-finalize", "boot-and-esp", "hardware"} {
+		steps = append(steps, pyjson.New().Set("name", name).Set("complete", true))
+	}
+	steps = append(steps,
+		pyjson.New().Set("name", "recipes"),
+		pyjson.New().Set("name", "recipe darwin27-kernel").Set("complete", true),
+		pyjson.New().Set("name", "recipe golden-gate-userspace"))
+	prior.raw.Set("steps", steps)
+	uuids := "SYSU=SYSTEM-UUID\nDATU=DATA-UUID\nPBU=PREBOOT-UUID\nRCU=RECOVERY-UUID\nGRP=DATA-UUID\nNAME=macOS\n"
+	must(t, os.WriteFile(filepath.Join(dir, "uuids.env"), []byte(uuids), 0o644))
+	must(t, os.MkdirAll(filepath.Join(dir, "kc"), 0o755))
+	must(t, os.WriteFile(filepath.Join(dir, "BootKernelExtensions.kc"), []byte("boot kc"), 0o644))
+	must(t, os.WriteFile(filepath.Join(dir, "kc", "SystemKernelExtensions.kc"), []byte("system kc"), 0o644))
+	return prior
+}
+
+// A run that stopped in recipes adopts the same five volumes through uuids.env, verified against the record
+// exactly as at group-volumes, and carries the kernel collections out with it.
+func TestRecipesResumeAdoptsTheFiveVolumes(t *testing.T) {
+	efi := filepath.Join(t.TempDir(), "EFI")
+	must(t, os.MkdirAll(efi, 0o755))
+	fake := newGroupFake(efi)
+	a := groupAssembler(t, fake)
+	prior := recipesPrior(t, filepath.Join(t.TempDir(), "prior"))
+	must(t, a.adopt(context.Background(), prior, false))
+	if a.group != "DATA-UUID" || a.devices["system"] != "disk5s2" || a.devices["data"] != "disk5s1" ||
+		a.devices["vm"] != "disk5s5" || a.uuids["system"] != "SYSTEM-UUID" ||
+		a.environment["GRP"] != "DATA-UUID" {
+		t.Fatalf("adopted group %q devices %v uuids %v env %v", a.group, a.devices, a.uuids, a.environment)
+	}
+	if a.mounts["esp"] != efi || !a.borrowed["esp"] {
+		t.Fatalf("ESP not borrowed at %q: mounts %q borrowed %v", efi, a.mounts["esp"], a.borrowed)
+	}
+	for rel, want := range map[string]string{
+		"BootKernelExtensions.kc": "boot kc", "kc/SystemKernelExtensions.kc": "system kc",
+	} {
+		body, err := os.ReadFile(filepath.Join(a.work, filepath.FromSlash(rel)))
+		must(t, err)
+		if string(body) != want {
+			t.Fatalf("%s carried over as %q, want %q", rel, body, want)
+		}
+	}
+	for _, call := range fake.calls {
+		for _, bad := range []string{"addVolume", "deleteVolume", "partitionDisk", "unmount " + efi} {
+			if strings.Contains(call, bad) {
+				t.Fatalf("resume issued %q", call)
+			}
+		}
+	}
+	if errs := a.close(context.Background()); len(errs) != 0 {
+		t.Fatalf("close: %v", errs)
+	}
+	if len(fake.mounts) != 0 {
+		t.Fatalf("volumes left mounted: %v", fake.mounts)
+	}
+}
+
+// What does not agree with the record is refused before anything is mounted: another system's volumes under
+// this build's names, a sixth volume, uuids.env naming another group.
+func TestRecipesResumeRefusesWhatDoesNotAgree(t *testing.T) {
+	cases := []struct {
+		name  string
+		why   string
+		fake  func(*groupFake)
+		prior func(t *testing.T, dir string, p *Prior)
+	}{
+		{name: "system in another group", why: "in group",
+			fake: func(f *groupFake) { f.groups["disk5s2"] = "OTHER-UUID" }},
+		{name: "another system's name", why: "not this build's volume",
+			fake: func(f *groupFake) { f.volumes[0]["Name"] = "Golden Gate" }},
+		{name: "a sixth volume", why: "holds 6 volumes",
+			fake: func(f *groupFake) {
+				f.volumes = append(f.volumes, map[string]any{"DeviceIdentifier": "disk5s6",
+					"Name": "Extra", "Roles": []any{}, "APFSVolumeUUID": "EXTRA-UUID"})
+			}},
+		{name: "uuids.env names another group", why: "uuids.env names the group",
+			prior: func(t *testing.T, dir string, p *Prior) {
+				uuids := "SYSU=SYSTEM-UUID\nDATU=DATA-UUID\nPBU=PREBOOT-UUID\nRCU=RECOVERY-UUID\nGRP=OTHER-UUID\nNAME=macOS\n"
+				must(t, os.WriteFile(filepath.Join(dir, "uuids.env"), []byte(uuids), 0o644))
+			}},
+		{name: "recorded at another index", why: "was recorded as",
+			prior: func(t *testing.T, dir string, p *Prior) { p.raw.Obj("volumes").Set("data", "disk1s9") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			efi := filepath.Join(t.TempDir(), "EFI")
+			must(t, os.MkdirAll(efi, 0o755))
+			fake := newGroupFake(efi)
+			if tc.fake != nil {
+				tc.fake(fake)
+			}
+			a := groupAssembler(t, fake)
+			dir := filepath.Join(t.TempDir(), "prior")
+			prior := recipesPrior(t, dir)
+			if tc.prior != nil {
+				tc.prior(t, dir, prior)
+			}
+			err := a.adopt(context.Background(), prior, false)
+			if err == nil || !strings.Contains(err.Error(), tc.why) {
+				t.Fatalf("err %v, want %q", err, tc.why)
+			}
+			for _, call := range fake.calls {
+				if strings.HasPrefix(call, "diskutil mount ") || strings.Contains(call, "addVolume") ||
+					strings.Contains(call, "deleteVolume") || strings.HasPrefix(call, "diskutil unmount") {
+					t.Fatalf("a refused container saw %q", call)
+				}
+			}
+		})
 	}
 }

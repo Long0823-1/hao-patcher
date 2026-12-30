@@ -363,7 +363,10 @@ type Dylib struct {
 }
 
 // AddDylib appends LC_LOAD_DYLIB (or the weak one) in the zero padding after the load commands. It gives the new file
-// and the range that changed besides the two counts in the header; the signature is left for signing to replace.
+// and the range that changed besides the two counts in the header; the signature is left for signing to replace. A
+// file that already references the dylib with exactly this command is given back unchanged (from == to == 0): the
+// edit's postcondition already holds, as when a resumed assembly runs a recipe over its own finished work. A
+// reference with any other command, timestamp or version is refused, as before.
 func AddDylib(data []byte, d Dylib) (out []byte, from, to int, err error) {
 	if len(d.Path) == 0 || d.Path[0] != '/' || bytes.IndexByte([]byte(d.Path), 0) >= 0 {
 		return nil, 0, 0, fmt.Errorf("dylib path must be absolute")
@@ -376,10 +379,40 @@ func AddDylib(data []byte, d Dylib) (out []byte, from, to int, err error) {
 	if err != nil {
 		return nil, 0, 0, err
 	}
+	want := uint32(lcLoadDylib)
+	if d.Weak {
+		want = lcLoadWeak
+	}
 	for _, n := range all {
-		if n.name == d.Path {
-			return nil, 0, 0, fmt.Errorf("%s is already referenced", d.Path)
+		if n.name != d.Path {
+			continue
 		}
+		if n.cmd == want {
+			// The one reference may be this very command, written by an earlier run of the same edit.
+			refs, same := 0, false
+			for _, c := range m.commands {
+				if !slices.Contains(dependencyCommands, c.cmd) || c.size < 24 {
+					continue
+				}
+				noff := int(le.Uint32(data[m.start+c.at+8:]))
+				if noff < 24 || noff >= c.size {
+					continue
+				}
+				raw := data[m.start+c.at+noff : m.start+c.at+c.size]
+				if end := bytes.IndexByte(raw, 0); end < 0 || string(raw[:end]) != d.Path {
+					continue
+				}
+				refs++
+				same = c.cmd == want &&
+					le.Uint32(data[m.start+c.at+12:]) == d.Timestamp &&
+					le.Uint32(data[m.start+c.at+16:]) == d.CurrentVersion &&
+					le.Uint32(data[m.start+c.at+20:]) == d.CompatVersion
+			}
+			if refs == 1 && same {
+				return slices.Clone(data), 0, 0, nil
+			}
+		}
+		return nil, 0, 0, fmt.Errorf("%s is already referenced", d.Path)
 	}
 	before, _ := m.dylibNames(false)
 	size := (24 + len(d.Path) + 1 + 7) &^ 7
@@ -489,7 +522,8 @@ func SetInstallName(data []byte, newPath string) (out []byte, sizeOff, from, to 
 	return out, s + 20, s + idCmd.at, s + spanEnd, nil
 }
 
-// WeakenDylib converts a single LC_LOAD_DYLIB for PATH in the x86_64 slice to LC_LOAD_WEAK_DYLIB.
+// WeakenDylib converts a single LC_LOAD_DYLIB for PATH in the x86_64 slice to LC_LOAD_WEAK_DYLIB. A file whose one
+// reference to PATH is already weak is given back unchanged: the edit's postcondition already holds.
 func WeakenDylib(data []byte, path string) (out []byte, at int, err error) {
 	if len(path) == 0 || path[0] != '/' || bytes.IndexByte([]byte(path), 0) >= 0 {
 		return nil, 0, fmt.Errorf("dylib path must be absolute")
@@ -499,10 +533,10 @@ func WeakenDylib(data []byte, path string) (out []byte, at int, err error) {
 		return nil, 0, err
 	}
 	s := m.start
-	hits := 0
+	hits, weak := 0, 0
 	hitAt := 0
 	for _, c := range m.commands {
-		if c.cmd != lcLoadDylib {
+		if c.cmd != lcLoadDylib && c.cmd != lcLoadWeak {
 			continue
 		}
 		if c.size < 24 {
@@ -515,11 +549,18 @@ func WeakenDylib(data []byte, path string) (out []byte, at int, err error) {
 		raw := data[s+c.at+noff : s+c.at+c.size]
 		end := bytes.IndexByte(raw, 0)
 		if end >= 0 && string(raw[:end]) == path {
-			hits++
+			if c.cmd == lcLoadWeak {
+				weak++
+			} else {
+				hits++
+			}
 			hitAt = s + c.at
 		}
 	}
-	if hits != 1 {
+	if hits == 0 && weak == 1 {
+		return slices.Clone(data), hitAt, nil
+	}
+	if hits != 1 || weak != 0 {
 		return nil, 0, fmt.Errorf("expected one LC_LOAD_DYLIB for %s, found %d", path, hits)
 	}
 	out = slices.Clone(data)

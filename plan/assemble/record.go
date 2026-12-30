@@ -20,10 +20,11 @@ import (
 // volumes, and how it ended. A failed run's record decides whether another run may go on where it stopped.
 
 // resumable are the layers a failed run can be continued at, and why running them again over what the failed attempt left
-// is safe. The layers before one must all have completed. Every other layer edits files in place (the recipes, the
-// snapshot, the posts) or makes the disk (layout, golden-system): those start from an empty disk. group-volumes is
-// continued only by adopting the volumes the failed run already made, verified against its record (adoptGroupVolumes):
-// a container that does not agree with the record is refused, never written over.
+// is safe. The layers before one must all have completed. Every other layer edits files in place (the snapshot, the
+// posts after one started) or makes the disk (layout, golden-system, golden-finalize): those start from an empty disk.
+// group-volumes is continued only by adopting the volumes the failed run already made, verified against its record
+// (adoptGroupVolumes): a container that does not agree with the record is refused, never written over. The layers
+// after group-volumes adopt the same five volumes the same way (verifyAdopted) before anything is mounted.
 var resumable = map[string]string{
 	"group-volumes": "only when the record and the container agree exactly (layout and golden-system complete, " +
 		"the five volumes System/Data/Preboot/Recovery/VM with their names, Data's UUID the recorded group): " +
@@ -31,12 +32,20 @@ var resumable = map[string]string{
 	"cache-build":  "reads prepared target views and writes only private cache scratch on Data; verified output is reused",
 	"boot-and-esp": "install-role writes into a group folder removed first; the ESP copy writes the same files again",
 	"hardware":     "OCLP's install_new_file replaces each destination; RSRRepair and the record plist are rewritten",
+	"recipes": "the recipe steps the failed run completed are kept and never run again (the kernel link among them); " +
+		"the step that stopped runs again over what it left, and every kind of recipe step tolerates that: a schema3 " +
+		"patch checks every edit against the target before writing anything and its installs and set/add/weaken edits " +
+		"are no-ops where their postcondition already holds, a native producer plans from read-only views and its " +
+		"apply writes the same files again (golden-gate-userspace's direct files, prepare record and sealed cryptex " +
+		"images included), and a hook script that started but did not complete is refused instead (prepare). The " +
+		"stock baseline is the System as adopted, so what the completed recipes changed is in it and the delta " +
+		"checkpoint judges only what this run changes",
 	"posts": "only when no post recipe started: the step remounts System read-only and runs every recipe from the first " +
 		"(laptop 1, 11-16: the System unmount at its start was refused by a process of the Recovery)",
 }
 
 // resumableOrder is resumable's order in the refusal's text.
-var resumableOrder = []string{"group-volumes", "cache-build", "boot-and-esp", "hardware", "posts"}
+var resumableOrder = []string{"group-volumes", "cache-build", "boot-and-esp", "hardware", "recipes", "posts"}
 
 // afterSnapshot are the layers a run that failed after its snapshot continues at, and why that is safe.
 var afterSnapshot = []string{"posts", "efi-bundle"}

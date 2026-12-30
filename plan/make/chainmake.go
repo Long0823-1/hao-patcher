@@ -2,6 +2,7 @@ package make
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/lythka/hao/plan/patch"
@@ -25,7 +26,23 @@ func FromChain(ctx context.Context, origin []byte, links []Link) ([]*Result, err
 	var sign *Sign
 	var ents []byte
 	var out []*Result
+	declared := map[string]string{} // add/weaken-dylib by op and path, and the recipe that declared it
 	for _, l := range links {
+		for _, e := range l.Spec.Edits {
+			if e.Op != "macho.add-dylib" && e.Op != "macho.weaken-dylib" {
+				continue
+			}
+			// Applying one again is a no-op (a resumed assembly), so a chain declaring it twice is caught
+			// here: two recipes adding the same library is a fault in the set, not a resume.
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(e.Args, &a)
+			if was, dup := declared[e.Op+" "+a.Path]; dup {
+				return nil, fmt.Errorf("%s: %s %s already declared by %s", l.Recipe, e.Op, a.Path, was)
+			}
+			declared[e.Op+" "+a.Path] = l.Recipe
+		}
 		if l.Spec.IsDoc() {
 			return nil, fmt.Errorf("%s: a document's chain needs no signing: make each link with FromSpec", l.Spec.Path)
 		}

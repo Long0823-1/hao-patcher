@@ -533,6 +533,9 @@ func (e *Edit) addDylib(data []byte) ([]byte, []Place, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if from == 0 && to == 0 { // already referenced with exactly this command: nothing changes
+		return out, nil, nil
+	}
 	// The two counts of the header change with the command; they are a place of this edit too.
 	m, _ := ParseImage(data)
 	head := m.start + 16
@@ -571,6 +574,9 @@ func (e *Edit) weakenDylib(data []byte) ([]byte, []Place, error) {
 	out, at, err := WeakenDylib(data, a.Path)
 	if err != nil {
 		return nil, nil, err
+	}
+	if bytes.Equal(out, data) { // already weak: nothing changes
+		return out, nil, nil
 	}
 	return out, []Place{{at, slices.Clone(data[at : at+4]), slices.Clone(out[at : at+4]), e.ID}}, nil
 }
@@ -685,7 +691,20 @@ func (s *Spec) Resolve(data []byte) ([]byte, []Place, error) {
 	}
 	input := work.SHA256(data)
 	var kept []Place
+	declared := map[string]bool{}
 	for _, e := range s.Edits {
+		if e.Op == "macho.add-dylib" || e.Op == "macho.weaken-dylib" {
+			// Each is a no-op where its postcondition already holds (a resumed assembly re-running a recipe),
+			// so declaring one twice in a single spec is caught here, not by the second application.
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(e.Args, &a)
+			if declared[e.Op+" "+a.Path] {
+				return nil, nil, fmt.Errorf("%s: %s %s declared twice", e.ID, e.Op, a.Path)
+			}
+			declared[e.Op+" "+a.Path] = true
+		}
 		var places []Place
 		var err error
 		switch {

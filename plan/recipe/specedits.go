@@ -2,6 +2,7 @@ package recipe
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +28,7 @@ func (e SpecEdits) Apply(ctx context.Context, c Change, w io.Writer) error {
 	data := input
 	var sign *mk.Sign
 	var singleResult *mk.Made
+	declared := map[string]string{} // add/weaken-dylib by op and path, and the recipe that declared it
 	for _, s := range c.Specs {
 		if err := ctx.Err(); err != nil {
 			return context.Cause(ctx)
@@ -47,6 +49,21 @@ func (e SpecEdits) Apply(ctx context.Context, c Change, w io.Writer) error {
 		spec, err := mk.ReadSpec(raw)
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", s.Recipe, s.Spec, err)
+		}
+		for _, e := range spec.Edits {
+			if e.Op != "macho.add-dylib" && e.Op != "macho.weaken-dylib" {
+				continue
+			}
+			// Applying one again is a no-op (a resumed assembly), so two recipes declaring it is caught
+			// here: it is a fault in the set, not a resume.
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(e.Args, &a)
+			if was, dup := declared[e.Op+" "+a.Path]; dup {
+				return fmt.Errorf("%s %s: %s %s already declared by %s", s.Recipe, s.Spec, e.Op, a.Path, was)
+			}
+			declared[e.Op+" "+a.Path] = s.Recipe
 		}
 		if data, _, err = spec.Resolve(data); err != nil {
 			return fmt.Errorf("%s %s: %w", s.Recipe, s.Spec, err)

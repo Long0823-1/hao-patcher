@@ -63,6 +63,16 @@ func (l *Ledger) Record(part Part, e Entry) error {
 	}
 	prev, had := partMap[e.Path]
 	if !had {
+		// An entry that leaves the file exactly as stock has it declares no diff: a recipe run again over its
+		// own finished work (a resumed assembly re-applying the step that stopped) records the same bytes it
+		// recorded before, against a baseline that already holds them, and the checkpoint would call the
+		// declared-but-unchanged file a finding. RecordInstall drops such writes the same way.
+		if stock, inStock := l.stocks[part].Lookup(e.Path); inStock && e.Verb != VerbRemoved &&
+			(e.Mode == "" || matchesMode(stock.Mode, e.Mode)) &&
+			((e.EffectiveKind() == KindFile && stock.Kind == KindFile && e.SHA256 != "" && e.SHA256 == stock.SHA256) ||
+				(e.EffectiveKind() == KindSymlink && stock.Kind == KindSymlink && e.Target == stock.Target)) {
+			return nil
+		}
 		partMap[e.Path] = e
 		return nil
 	}

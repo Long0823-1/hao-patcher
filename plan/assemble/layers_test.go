@@ -393,14 +393,14 @@ func TestResumePoint(t *testing.T) {
 		}
 		return "at " + Layers[i].Name
 	}
-	for _, name := range []string{"group-volumes", "boot-and-esp", "hardware", "cache-build", "posts"} {
+	for _, name := range []string{"group-volumes", "boot-and-esp", "hardware", "recipes", "cache-build", "posts"} {
 		if got := at(priorAt(t, "/local-a", name), false); got != "at "+name {
 			t.Errorf("%s: %s", name, got)
 		}
 	}
-	for _, name := range []string{"layout", "golden-system", "golden-finalize", "recipes", "cache-install", "snapshot", "efi-bundle"} {
+	for _, name := range []string{"layout", "golden-system", "golden-finalize", "cache-install", "snapshot", "efi-bundle"} {
 		if got := at(priorAt(t, "/local-a", name), false); !strings.Contains(got, "stopped in step "+name+", which cannot be run again") ||
-			!strings.HasSuffix(got, "resumable: group-volumes, cache-build, boot-and-esp, hardware, posts") {
+			!strings.HasSuffix(got, "resumable: group-volumes, cache-build, boot-and-esp, hardware, recipes, posts") {
 			t.Errorf("%s: %s", name, got)
 		}
 	}
@@ -430,6 +430,37 @@ func TestResumePoint(t *testing.T) {
 	renamed.raw.Obj("configuration").Set("disk", "disk0").Set("confirm_disk", "disk0").Set("image", "/elsewhere.img")
 	if got := at(renamed, false); got != "at boot-and-esp" {
 		t.Errorf("another disk name: %s", got)
+	}
+}
+
+// A run that stopped in recipes resumes there: the recipe steps it completed are kept (the kernel link is not
+// run again), the native step that stopped runs again, and a hook script that stopped is refused.
+func TestRecipesResumeKeepsCompletedSteps(t *testing.T) {
+	c := fixtureConfig(t, "/local-b")
+	c.kitDir = "/kit" // the native producers run the kernel and userspace hooks; hao is a script
+	prepare := func(p *Prior) (*assembler, error) {
+		b := &Build{Config: c, Runner: &imageFake{}, CheckKit: Unchecked("a test"), Prior: p}
+		a, start, err := b.prepare()
+		if err == nil && Layers[start].Name != "recipes" {
+			t.Fatalf("start %s, want recipes", Layers[start].Name)
+		}
+		return a, err
+	}
+	a, err := prepare(priorAt(t, "/local-a", "recipes", "recipe darwin27-kernel!", "recipe golden-gate-userspace"))
+	must(t, err)
+	if !a.kept["recipe darwin27-kernel"] || a.kept["recipe golden-gate-userspace"] || len(a.kept) != 1 {
+		t.Fatalf("kept %v", a.kept)
+	}
+	_, err = prepare(priorAt(t, "/local-a", "recipes",
+		"recipe darwin27-kernel!", "recipe golden-gate-userspace!", "recipe hao"))
+	if err == nil || !strings.Contains(err.Error(), "recipe hao, a hook script, which cannot be run again") {
+		t.Fatalf("a stopped hook script: %v", err)
+	}
+	// A script that never started is no bar: it runs for the first time.
+	a, err = prepare(priorAt(t, "/local-a", "recipes", "recipe darwin27-kernel!", "recipe golden-gate-userspace!"))
+	must(t, err)
+	if len(a.kept) != 2 {
+		t.Fatalf("kept %v", a.kept)
 	}
 }
 

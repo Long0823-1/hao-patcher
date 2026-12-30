@@ -357,3 +357,38 @@ func TestRecordRemoveNonStockTransientFileIsNoOp(t *testing.T) {
 		t.Fatalf("expected 0 entries for non-stock remove, got %+v", d.Entries)
 	}
 }
+
+// A recipe run again over its own finished work (a resumed assembly) records the bytes already on disk; against a
+// baseline that already holds them that is no diff, and the checkpoint must not call it unchanged_on_disk. A mode
+// change on the same bytes is still a diff and is kept.
+func TestRecordUnchangedFromStockIsNoOp(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "tool", "same bytes")
+	stock, err := SnapshotRoot(t.Context(), PartSystem, "", root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	led := NewLedger("", "", "")
+	led.AttachStock(stock)
+	if err := led.Record(PartSystem, Entry{Path: "tool", Verb: VerbModified, Patch: "again",
+		SHA256: sha("same bytes"), StockSHA256: sha("same bytes"), Mode: stock.Entries[0].Mode, Ops: []string{"again"}}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := led.Build(PartSystem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Entries) != 0 {
+		t.Fatalf("unchanged entry kept: %+v", d.Entries)
+	}
+	if _, err := VerifyRoot(t.Context(), stock, root, nil, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := led.Record(PartSystem, Entry{Path: "tool", Verb: VerbModified, Patch: "again",
+		SHA256: sha("same bytes"), StockSHA256: sha("same bytes"), Mode: "0700", Ops: []string{"again"}}); err != nil {
+		t.Fatal(err)
+	}
+	if d, err = led.Build(PartSystem); err != nil || len(d.Entries) != 1 {
+		t.Fatalf("mode-only change dropped: %+v %v", d, err)
+	}
+}

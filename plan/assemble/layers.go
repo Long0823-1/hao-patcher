@@ -155,7 +155,7 @@ type assembler struct {
 	deltas         *delta.Ledger                       // per-part 7-part delta ledger written to work/deltas/
 	finish         []string
 	after          bool            // going on after the snapshot
-	kept           map[string]bool // post steps a failed run completed: not run again
+	kept           map[string]bool // recipe/post steps a failed run completed: not run again
 	snapshotRecord any
 	resumed        *pyjson.Object
 	started        string
@@ -308,14 +308,28 @@ func (b *Build) prepare() (*assembler, int, error) {
 	if a.items, err = a.recipeItems(); err != nil {
 		return nil, 0, err
 	}
-	if b.AfterSnapshot {
-		wanted := map[string]bool{}
-		for _, it := range a.items["posts"] {
-			wanted[it.step] = true
+	if b.Prior != nil && (b.AfterSnapshot || b.order[start].Name == "recipes") {
+		// The steps of the layer being continued that the failed run completed are kept: they are not run again
+		// over their own work (the kernel link among the recipes; the posts after the snapshot). What did not
+		// complete runs again, which resumable says why each kind tolerates.
+		layer := b.order[start].Name
+		wanted := map[string]item{}
+		for _, it := range a.items[layer] {
+			wanted[it.step] = it
 		}
 		for _, row := range b.Prior.steps() {
-			if wanted[row.Str("name")] && complete(row) {
-				a.kept[row.Str("name")] = true
+			it, ok := wanted[row.Str("name")]
+			if !ok {
+				continue
+			}
+			if complete(row) {
+				a.kept[it.step] = true
+			} else if layer == "recipes" && it.kind == "recipe" && it.script != "" &&
+				!(a.config.kitDir != "" && a.hasNativeHook(it.recipe)) {
+				// A hook script that started but did not complete left work nothing here can judge: it is not
+				// run again over itself. A script that never started runs for the first time, as usual.
+				return nil, 0, fmt.Errorf("the failed run stopped in %s, a hook script, which cannot be run again "+
+					"over its own partial work: start from an empty disk", it.step)
 			}
 		}
 	}
@@ -447,7 +461,7 @@ func (a *assembler) layers(ctx context.Context, start int) error {
 				a.reuse(row)
 			}
 		}
-		if a.after {
+		if a.after || len(a.kept) > 0 {
 			for _, row := range b.Prior.steps() {
 				if a.kept[row.Str("name")] {
 					a.reuse(row)
@@ -457,7 +471,10 @@ func (a *assembler) layers(ctx context.Context, start int) error {
 			if kept == nil {
 				kept = []any{}
 			}
-			a.resumed.Set("after_snapshot", true).Set("kept", kept)
+			if a.after {
+				a.resumed.Set("after_snapshot", true)
+			}
+			a.resumed.Set("kept", kept)
 		}
 		// every planned step of the layers that are not run again has an end
 		for _, l := range b.order[:start] {

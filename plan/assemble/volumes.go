@@ -309,7 +309,7 @@ func (a *assembler) adopt(ctx context.Context, prior *Prior, readonly bool) erro
 		}
 		return a.adoptGroupVolumes(ctx, prior)
 	}
-	return a.adoptFromDir(ctx, prior.Work, readonly)
+	return a.adoptFromDir(ctx, prior.Work, readonly, prior)
 }
 
 // priorResumeLayer is the first layer the failed run did not complete, or "" when it completed them all.
@@ -579,8 +579,12 @@ func (a *assembler) recordUUIDs(ctx context.Context) error {
 }
 
 // adoptFromDir attaches a.target, verifies its APFS volume UUIDs against DIR/{uuids.env,set-id.json}, mounts every
-// volume, and copies the volume metadata into a.work (unless DIR is already a.work).
-func (a *assembler) adoptFromDir(ctx context.Context, dir string, readonly bool) error {
+// volume, and copies the volume metadata into a.work (unless DIR is already a.work). With PRIOR (a resumed run,
+// not the base-image cache) the container must also agree with the failed run's record exactly, as at
+// group-volumes: the five volumes with their names and roles, Data's UUID the recorded group and System/Data in
+// it, the recorded partition indexes, and uuids.env naming those very volumes. A container holding another
+// system's volumes — or this build's name over another group — is refused before anything is mounted.
+func (a *assembler) adoptFromDir(ctx context.Context, dir string, readonly bool, prior *Prior) error {
 	text, err := os.ReadFile(filepath.Join(dir, "uuids.env"))
 	if err != nil {
 		return fmt.Errorf("the failed run left no list of its volumes: %w", err)
@@ -628,6 +632,11 @@ func (a *assembler) adoptFromDir(ctx context.Context, dir string, readonly bool)
 	a.setDevice("esp", espDevice(a.target))
 	a.group = values["GRP"]
 	a.environment["GRP"] = a.group
+	if prior != nil {
+		if err := a.verifyAdopted(ctx, info, prior, values); err != nil {
+			return err
+		}
+	}
 	for _, key := range volumeKeys {
 		if key == "system" && readonly {
 			err = a.mountSystemReadonly(ctx)
@@ -646,8 +655,64 @@ func (a *assembler) adoptFromDir(ctx context.Context, dir string, readonly bool)
 			return err
 		}
 		if links, err := os.ReadFile(filepath.Join(dir, firmlinksFile)); err == nil { // the firmlinks it left to the target
-			return os.WriteFile(filepath.Join(a.work, firmlinksFile), links, 0o644)
+			if err := os.WriteFile(filepath.Join(a.work, firmlinksFile), links, 0o644); err != nil {
+				return err
+			}
 		}
+		// The kernel collections keepCollections copied out of the System as darwin27-kernel linked them: a
+		// resumed run that keeps that recipe does not link them again, so the copies carry over as they are.
+		for _, rel := range []string{"BootKernelExtensions.kc", "kc/BootKernelExtensions.kc",
+			"kc/BootKernelExtensions.kc.elides", "kc/SystemKernelExtensions.kc"} {
+			body, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+			if err != nil {
+				continue // a run that stopped before the kernel link left none
+			}
+			dst := filepath.Join(a.work, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst, body, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// verifyAdopted is the record half of adoptFromDir: the container INFO holds exactly the failed run's five
+// volumes (verifyGroupVolumes against its recorded group), at the partition indexes it recorded them at, and
+// uuids.env's VALUES name those volumes and that group. Nothing has been mounted yet when this refuses.
+func (a *assembler) verifyAdopted(ctx context.Context, info engine.Dict, prior *Prior, values map[string]string) error {
+	group := prior.raw.Str("group_uuid")
+	if group == "" {
+		return fmt.Errorf("the failed run recorded no volume group: refusing to adopt the container")
+	}
+	if target := prior.raw.Obj("target"); target != nil && target.Str("kind") != a.target.Kind() {
+		return fmt.Errorf("the failed run's target was a %s, not a %s: refusing", target.Str("kind"), a.target.Kind())
+	}
+	found, err := a.verifyGroupVolumes(ctx, info, group)
+	if err != nil {
+		return err
+	}
+	if err := recordedVolumesMatch(prior, found, espDevice(a.target)); err != nil {
+		return err
+	}
+	for _, v := range uuidVariables {
+		if !strings.EqualFold(values[v.variable], uuidOf(found[v.key])) {
+			return fmt.Errorf("uuids.env names the %s volume %s, not %s as recorded: refusing",
+				v.key, values[v.variable], uuidOf(found[v.key]))
+		}
+		if a.devices[v.key] != found[v.key].Str("DeviceIdentifier") {
+			return fmt.Errorf("the %s volume is %s, not %s as adopted: refusing",
+				v.key, a.devices[v.key], found[v.key].Str("DeviceIdentifier"))
+		}
+	}
+	if !strings.EqualFold(values["GRP"], group) {
+		return fmt.Errorf("uuids.env names the group %s, not %s as recorded: refusing", values["GRP"], group)
+	}
+	if a.devices["vm"] != found["vm"].Str("DeviceIdentifier") {
+		return fmt.Errorf("the vm volume is %s, not %s as adopted: refusing",
+			a.devices["vm"], found["vm"].Str("DeviceIdentifier"))
 	}
 	return nil
 }
