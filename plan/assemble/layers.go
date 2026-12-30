@@ -349,7 +349,7 @@ func (b *Build) Run(run *jobs.Run) (err error) {
 	if err := os.MkdirAll(filepath.Dir(a.work), 0o755); err != nil {
 		return refused(err)
 	}
-	if err := os.Mkdir(a.work, 0o755); err != nil { // a work folder that is there belongs to another run
+	if err := claimWorkFolder(a.work, func(s string) { run.Log(work.Info, s) }); err != nil {
 		return refused(err)
 	}
 	a.cmd = &commands{runner: b.Runner, work: a.work, now: b.now, say: func(s string) { run.Log(work.Info, s) }}

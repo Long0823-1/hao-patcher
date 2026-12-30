@@ -179,6 +179,58 @@ func ResumePoint(c *Config, prior *Prior, after bool) (int, error) {
 	return start, nil
 }
 
+// claimWorkFolder makes the run's work folder. A folder left by an earlier run — confirmed by its build.json record
+// (unit pipeline, operation golden-first-image, a finished status) — is moved aside whole, never mixed into this run,
+// so a failed assembly can simply be started again. An empty folder is taken over. Anything else at the path is
+// refused untouched: it is not hao's to move.
+func claimWorkFolder(work string, say func(string)) error {
+	err := os.Mkdir(work, 0o755)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	info, lerr := os.Lstat(work)
+	if lerr != nil {
+		return lerr
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("the work folder %s is not a folder hao made; move it aside and start again", work)
+	}
+	entries, rerr := os.ReadDir(work)
+	if rerr != nil {
+		return rerr
+	}
+	if len(entries) == 0 {
+		return nil // an empty folder holds nothing of another run
+	}
+	prior, perr := ReadPrior(work)
+	if perr != nil || prior.raw.Str("unit") != "pipeline" || prior.raw.Str("operation") != "golden-first-image" ||
+		!slices.Contains([]string{"failed", "assembled"}, prior.raw.Str("status")) {
+		return fmt.Errorf("the work folder %s holds files hao cannot confirm are an earlier run's; "+
+			"move it aside and start again", work)
+	}
+	stamp := strings.NewReplacer(":", "", "-", "", "T", "-", ".", "-").Replace(prior.raw.Str("date"))
+	if stamp == "" {
+		stamp = "undated"
+	}
+	aside := work + ".previous-" + stamp
+	for n := 2; ; n++ {
+		if _, serr := os.Lstat(aside); errors.Is(serr, os.ErrNotExist) {
+			break
+		}
+		aside = fmt.Sprintf("%s.previous-%s-%d", work, stamp, n)
+	}
+	if err := os.Rename(work, aside); err != nil {
+		return err
+	}
+	if say != nil {
+		say(fmt.Sprintf("the earlier run's work folder was moved aside to %s", aside))
+	}
+	return os.Mkdir(work, 0o755)
+}
+
 // writeRecord writes WORK/build.json so that the last one written is whole whatever happens: a new file, flushed, put in
 // its place, and the folder flushed.
 func writeRecord(work string, record *pyjson.Object) error {
