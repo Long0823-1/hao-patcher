@@ -216,3 +216,25 @@ func TestContainerRendering(t *testing.T) {
 		t.Fatal("container+disk rendered")
 	}
 }
+
+// alreadyUnmountFake answers every unmount as diskutil does for a volume that is not mounted (the real
+// failure: a container target's prepare unmounted the placeholder, then the layout step asked again).
+type alreadyUnmountFake struct{ calls int }
+
+func (f *alreadyUnmountFake) Run(_ context.Context, c Call) ([]byte, error) {
+	f.calls++
+	return nil, fmt.Errorf("%s: exit status 1: disk5s1 was already unmounted", strings.Join(c.Argv, " "))
+}
+
+func TestAlreadyUnmountedIsSuccess(t *testing.T) {
+	if alreadyUnmounted(nil) || alreadyUnmounted(fmt.Errorf("diskutil unmount disk5s1: exit status 1: dissented by mds")) {
+		t.Fatal("a refusal was taken for already-unmounted")
+	}
+	fake := &alreadyUnmountFake{}
+	a := &assembler{cmd: toolsFor(fake)}
+	must(t, a.unmount(context.Background(), "disk5s1"))
+	must(t, a.unmountClean(context.Background(), "disk5s1"))
+	if fake.calls != 2 { // one attempt each: no retries, no force
+		t.Fatalf("calls %d, want 2", fake.calls)
+	}
+}

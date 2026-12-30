@@ -55,7 +55,8 @@ func (a *assembler) create(ctx context.Context, _ *work.Report) error {
 		return errors.New("new image must initially contain only its System volume")
 	}
 	placeholder := engine.AsDict(info.List("Volumes")[0]).Str("DeviceIdentifier")
-	if err := a.cmd.run(ctx, "diskutil", "unmount", placeholder); err != nil {
+	// A container target's prepare already unmounted its placeholder; asking again is not a failure.
+	if err := a.cmd.run(ctx, "diskutil", "unmount", placeholder); err != nil && !alreadyUnmounted(err) {
 		return err
 	}
 	// APFS rejects promoting an ordinary volume to System (-69599): the System volume is made with its role, and the

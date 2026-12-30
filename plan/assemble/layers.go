@@ -669,7 +669,7 @@ const unmountLimit = 2 * time.Minute
 func (a *assembler) unmountClean(ctx context.Context, what string) error {
 	var err error
 	for try := 1; try <= unmountTries; try++ {
-		if _, err = a.cmd.call(ctx, Call{Argv: []string{"diskutil", "unmount", what}, Limit: unmountLimit}); err == nil {
+		if _, err = a.cmd.call(ctx, Call{Argv: []string{"diskutil", "unmount", what}, Limit: unmountLimit}); err == nil || alreadyUnmounted(err) {
 			return nil
 		}
 		if try < unmountTries {

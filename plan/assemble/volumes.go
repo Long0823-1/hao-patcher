@@ -139,11 +139,18 @@ func (a *assembler) mountSystemReadonly(ctx context.Context) error {
 	return nil
 }
 
+// alreadyUnmounted is diskutil answering an unmount of a volume that is not mounted: exit status 1 with
+// "diskNsM was already unmounted". The state the caller wants already holds (a container target's prepare
+// unmounts its placeholder before the layout step asks again), so it is success, not a refusal to retry.
+func alreadyUnmounted(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "was already unmounted")
+}
+
 // unmount unmounts WHAT (a mount point or a device), again after a pause while a process holds it, then forced: the
 // callers mount the volume again themselves, so nothing is lost by forcing.
 func (a *assembler) unmount(ctx context.Context, what string) error {
 	for try := 1; try <= unmountTries; try++ {
-		if err := a.cmd.run(ctx, "diskutil", "unmount", what); err == nil {
+		if err := a.cmd.run(ctx, "diskutil", "unmount", what); err == nil || alreadyUnmounted(err) {
 			return nil
 		}
 		if err := context.Cause(ctx); err != nil {
@@ -154,7 +161,10 @@ func (a *assembler) unmount(ctx context.Context, what string) error {
 			return err
 		}
 	}
-	return a.cmd.run(ctx, "diskutil", "unmount", "force", what)
+	if err := a.cmd.run(ctx, "diskutil", "unmount", "force", what); err != nil && !alreadyUnmounted(err) {
+		return err
+	}
+	return nil
 }
 
 // unmountVolume unmounts KEY's volume (WHAT: its mount point or device) and forgets the mount. This program's own handle
