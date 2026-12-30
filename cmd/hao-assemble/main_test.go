@@ -75,7 +75,7 @@ func TestAutoPrior(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No record: a fresh start, no note.
-	if prior, note, err := autoPrior(config); prior != nil || note != "" || err != nil {
+	if prior, after, note, err := autoPrior(config); prior != nil || after || note != "" || err != nil {
 		t.Fatalf("no record: prior %v note %q err %v", prior, note, err)
 	}
 	writeRecord := func(status, configuration string) {
@@ -93,27 +93,74 @@ func TestAutoPrior(t *testing.T) {
 	}
 	// Stopped in group-volumes, the container renumbered since: resumed there.
 	writeRecord("failed", configJSON("macOS", "disk1", "disk9s2"))
-	prior, note, err := autoPrior(config)
-	if err != nil || prior == nil || note != "group-volumes" || prior.Work != work {
+	prior, after, note, err := autoPrior(config)
+	if err != nil || prior == nil || after || note != "group-volumes" || prior.Work != work {
 		t.Fatalf("resumable: prior %v note %q err %v", prior, note, err)
 	}
 	// A run that did not fail is not resumed.
 	writeRecord("assembled", configJSON("macOS", "disk5", "disk0s2"))
-	if prior, note, err := autoPrior(config); prior != nil || err != nil ||
+	if prior, after, note, err := autoPrior(config); prior != nil || after || err != nil ||
 		!strings.Contains(note, "did not fail") {
 		t.Fatalf("assembled: prior %v note %q err %v", prior, note, err)
 	}
 	// Another kit's configuration is not resumed.
 	writeRecord("failed", configJSON("Other", "disk5", "disk0s2"))
-	if prior, note, err := autoPrior(config); prior != nil || err != nil ||
+	if prior, after, note, err := autoPrior(config); prior != nil || after || err != nil ||
 		!strings.Contains(note, "configuration differs") {
 		t.Fatalf("another kit: prior %v note %q err %v", prior, note, err)
+	}
+	// Stopped in posts after a post completed, with the snapshot recorded (the 2026-12-30
+	// container run: opencore-generic complete, hao-opencore stopped): resumed after the
+	// snapshot, where the ESP-writing posts run again.
+	writeSteps := func(configuration, snapshot, stopped string) {
+		t.Helper()
+		var steps []string
+		for _, layer := range assemble.Layers {
+			if layer.Name == stopped {
+				steps = append(steps, `{"name": "`+layer.Name+`"}`)
+				break
+			}
+			steps = append(steps, `{"name": "`+layer.Name+`", "complete": true}`)
+		}
+		steps = append(steps,
+			`{"name": "post opencore-generic", "complete": true}`,
+			`{"name": "post hao-opencore"}`)
+		record := `{"status": "failed", "configuration": ` + configuration +
+			`, "snapshot": ` + snapshot + `, "steps": [` + strings.Join(steps, ",") + `]}`
+		if err := os.WriteFile(filepath.Join(work, "build.json"), []byte(record), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := `{"volume_uuid": "SYSTEM-UUID", "snapshots": [], "sealed": "No"}`
+	writeSteps(configJSON("macOS", "disk1", "disk9s2"), snapshot, "posts")
+	prior, after, note, err = autoPrior(config)
+	if err != nil || prior == nil || !after || !strings.Contains(note, "posts (after the snapshot") ||
+		!strings.Contains(note, "ESP-writing posts run again") {
+		t.Fatalf("after the snapshot: prior %v after %v note %q err %v", prior, after, note, err)
+	}
+	// The same record without a recorded snapshot cannot be verified: not resumed.
+	writeSteps(configJSON("macOS", "disk5", "disk0s2"), "null", "posts")
+	if prior, after, note, err := autoPrior(config); prior != nil || after || err != nil ||
+		!strings.Contains(note, "recorded no snapshot") {
+		t.Fatalf("no snapshot recorded: prior %v after %v note %q err %v", prior, after, note, err)
+	}
+	// Another kit's configuration is not resumed after the snapshot either.
+	writeSteps(configJSON("Other", "disk5", "disk0s2"), snapshot, "posts")
+	if prior, after, note, err := autoPrior(config); prior != nil || after || err != nil ||
+		!strings.Contains(note, "configuration differs") {
+		t.Fatalf("another kit after the snapshot: prior %v after %v note %q err %v", prior, after, note, err)
+	}
+	// Stopped in efi-bundle with the snapshot recorded: resumed there, after the snapshot.
+	writeSteps(configJSON("macOS", "disk5", "disk0s2"), snapshot, "efi-bundle")
+	prior, after, note, err = autoPrior(config)
+	if err != nil || prior == nil || !after || note != "efi-bundle (after the snapshot)" {
+		t.Fatalf("efi-bundle: prior %v after %v note %q err %v", prior, after, note, err)
 	}
 	// An unreadable record is an error, never silently started over.
 	if err := os.WriteFile(filepath.Join(work, "build.json"), []byte("not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := autoPrior(config); err == nil {
+	if _, _, _, err := autoPrior(config); err == nil {
 		t.Fatal("unreadable record accepted")
 	}
 }

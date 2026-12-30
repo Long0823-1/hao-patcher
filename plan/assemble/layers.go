@@ -310,8 +310,10 @@ func (b *Build) prepare() (*assembler, int, error) {
 	}
 	if b.Prior != nil && (b.AfterSnapshot || b.order[start].Name == "recipes") {
 		// The steps of the layer being continued that the failed run completed are kept: they are not run again
-		// over their own work (the kernel link among the recipes; the posts after the snapshot). What did not
-		// complete runs again, which resumable says why each kind tolerates.
+		// over their own work (the kernel link among the recipes; the posts after the snapshot). The one
+		// exception is a post known to write the ESP after the snapshot: it runs again even when recorded
+		// complete, because the ESP may have been restored since (writesESP says why that is safe). What did
+		// not complete runs again, which resumable says why each kind tolerates.
 		layer := b.order[start].Name
 		wanted := map[string]item{}
 		for _, it := range a.items[layer] {
@@ -323,7 +325,9 @@ func (b *Build) prepare() (*assembler, int, error) {
 				continue
 			}
 			if complete(row) {
-				a.kept[it.step] = true
+				if !(b.AfterSnapshot && layer == "posts" && a.writesESP(it)) {
+					a.kept[it.step] = true
+				}
 			} else if layer == "recipes" && it.kind == "recipe" && it.script != "" &&
 				!(a.config.kitDir != "" && a.hasNativeHook(it.recipe)) {
 				// A hook script that started but did not complete left work nothing here can judge: it is not
@@ -432,8 +436,11 @@ func (a *assembler) stopped(err error, cleanup []string) error {
 		what = "building macOS 27 stopped in the step " + a.steps[n-1].Str("name")
 	}
 	do := []string{"Start again from an empty disk."}
-	if _, rerr := ResumePoint(a.config, &Prior{Work: a.work, raw: a.record("failed", err.Error(), cleanup)}, false); rerr == nil {
+	prior := &Prior{Work: a.work, raw: a.record("failed", err.Error(), cleanup)}
+	if _, rerr := ResumePoint(a.config, prior, false); rerr == nil {
 		do = []string{"Start again: hao goes on at this step."}
+	} else if _, rerr := ResumePoint(a.config, prior, true); rerr == nil {
+		do = []string{"Start again: hao goes on after the snapshot, running the ESP-writing posts again."}
 	}
 	return &work.Stop{What: what, Why: err.Error(), Left: left, Do: do, Err: err}
 }
@@ -473,6 +480,25 @@ func (a *assembler) layers(ctx context.Context, start int) error {
 			}
 			if a.after {
 				a.resumed.Set("after_snapshot", true)
+				// ESP posts the failed run completed run again (prepare): name them in the record
+				// and the log, so a second failure's record shows they were not kept.
+				var rerun []any
+				for _, it := range a.items[b.order[start].Name] {
+					if a.writesESP(it) && slices.ContainsFunc(b.Prior.steps(), func(row *pyjson.Object) bool {
+						return row.Str("name") == it.step && complete(row)
+					}) {
+						rerun = append(rerun, it.step)
+					}
+				}
+				if len(rerun) > 0 {
+					a.resumed.Set("esp_posts_rerun", rerun)
+					names := make([]string, len(rerun))
+					for i, step := range rerun {
+						names[i] = step.(string)
+					}
+					a.cmd.say("RESUME after the snapshot: ESP-writing posts run again, not kept: " +
+						strings.Join(names, ", "))
+				}
 			}
 			a.resumed.Set("kept", kept)
 		}

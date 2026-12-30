@@ -4,10 +4,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/lythka/hao/core/delta"
+	"github.com/lythka/hao/core/pyjson"
 	"github.com/lythka/hao/core/work"
 	"github.com/lythka/hao/plan/schema3"
 )
@@ -184,5 +186,72 @@ func TestNativeGenericPostOnSharedESP(t *testing.T) {
 	}
 	if got := readESP(t, esp, "EFI/OC-GoldenGate/Kexts/VirtualSMC.kext/Contents/MacOS/VirtualSMC"); got != "smc" {
 		t.Fatalf("Golden Gate VirtualSMC: %q", got)
+	}
+}
+
+// After the snapshot, a completed post known to write the ESP is not kept: it runs again, because
+// the ESP may have been restored since the failed run (2026-12-30: opencore-generic was recorded
+// complete but had written Tahoe's EFI/OC, which the person then restored, leaving
+// EFI/OC-GoldenGate without it). A completed Data post is kept, and a post script, whose writes
+// are not known, is kept as before.
+func TestAfterSnapshotESPPostsRunAgainNotKept(t *testing.T) {
+	c := fixtureConfig(t, "/local-b")
+	posts := append(slices.Clone(c.raw.List("posts")),
+		pyjson.New().Set("name", "opencore-generic").Set("folder", "/staged/posts/opencore-generic"))
+	c = c.with("posts", posts)
+	c.kitDir = "/kit" // the native producer runs opencore-generic
+	p := priorAt(t, "/local-a", "posts", "post esp!", "post opencore-generic!")
+	p.raw.Set("snapshot", pyjson.New().Set("volume_uuid", "SYSTEM-UUID").
+		Set("snapshots", []any{}).Set("sealed", nil))
+	p.raw.Obj("configuration").Set("posts", posts)
+	b := &Build{Config: c, Runner: &imageFake{}, CheckKit: Unchecked("a test"),
+		Prior: p, AfterSnapshot: true}
+	a, start, err := b.prepare()
+	must(t, err)
+	if Layers[start].Name != "posts" {
+		t.Fatalf("start %s, want posts", Layers[start].Name)
+	}
+	if a.kept["post opencore-generic"] {
+		t.Fatalf("ESP post kept, want run again: kept %v", a.kept)
+	}
+	if !a.kept["post esp"] || len(a.kept) != 1 {
+		t.Fatalf("kept %v, want only the script post", a.kept)
+	}
+}
+
+// writesESP knows the native OpenCore posts and schema3 EFI patches, and nothing else.
+func TestWritesESP(t *testing.T) {
+	c := fixtureConfig(t, "/local-b")
+	c.kitDir = "/kit"
+	a := &assembler{config: c, schema3ByID: map[string]*schema3.Patch{
+		"efi-patch": {ID: "efi-patch", Stage: schema3.StageEFI, Part: delta.PartEFI},
+		"data-patch": {ID: "data-patch", Stage: schema3.StagePost,
+			Install: []schema3.InstallItem{{To: "Library/LaunchDaemons/x.plist"}}},
+		"oc-edit": {ID: "oc-edit", Stage: schema3.StagePost,
+			Edit: []schema3.EditTarget{{Path: "EFI/OC/config.plist"}}},
+		"bind": {ID: "bind", Stage: schema3.StagePost,
+			Late: []schema3.LateOp{{Op: schema3.LateOCBindKernelRepairs}}},
+	}}
+	for _, tc := range []struct {
+		it   item
+		want bool
+	}{
+		{item{recipe: "opencore-generic", kind: "post"}, true},
+		{item{recipe: "esp", kind: "post", script: "/staged/posts/esp/apply.sh"}, false},
+		{item{recipe: "efi-patch", kind: "schema3"}, true},
+		{item{recipe: "data-patch", kind: "schema3"}, false},
+		{item{recipe: "oc-edit", kind: "schema3"}, true},
+		{item{recipe: "bind", kind: "schema3-late"}, true},
+		{item{recipe: "unknown", kind: "schema3"}, false},
+	} {
+		if got := a.writesESP(tc.it); got != tc.want {
+			t.Errorf("writesESP(%+v) = %v, want %v", tc.it, got, tc.want)
+		}
+	}
+	// Without a kit the native post does not run (its script would), so it is not known to
+	// write the ESP and stays kept.
+	c.kitDir = ""
+	if a.writesESP(item{recipe: "opencore-generic", kind: "post"}) {
+		t.Error("script-run generic post claimed as ESP writer")
 	}
 }

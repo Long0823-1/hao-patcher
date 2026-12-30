@@ -51,8 +51,11 @@ var resumableOrder = []string{"group-volumes", "cache-build", "boot-and-esp", "h
 var afterSnapshot = []string{"posts", "efi-bundle"}
 
 const afterSnapshotWhy = "after the snapshot the System is only read: the posts write Data, Preboot, Recovery and the ESP and " +
-	"efi-bundle exports the ESP. The post steps the failed run completed are kept; the rest run in set " +
-	"order from the first that did not complete, which runs again over what it left"
+	"efi-bundle exports the ESP. The post steps the failed run completed are kept, except the ones known to " +
+	"write the ESP, which run again: the ESP may have been restored since the failed run (or that run wrote " +
+	"another OpenCore directory than this one writes), and each ESP post sets or deduplicates its " +
+	"configuration entries, replaces the kexts it installs and keeps an identity already present. The rest " +
+	"run in set order from the first that did not complete, which runs again over what it left"
 
 // FinishKinds are what a build may leave to the target's finish: the firmlinks (the tool needs AMFI relaxed) and the boot
 // snapshot, which has to follow them.

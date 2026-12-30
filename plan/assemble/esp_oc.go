@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/lythka/hao/core/delta"
+	"github.com/lythka/hao/core/producer"
 	"github.com/lythka/hao/plan/schema3"
 )
 
@@ -26,6 +27,61 @@ const (
 	tahoeOCDir      = "EFI/OC"
 	goldenGateOCDir = "EFI/OC-GoldenGate"
 )
+
+// writesESP reports whether a post item is known to write the ESP: a native post producer whose
+// spec writes esp (the OpenCore posts), or a schema3 patch for the EFI part, with an EFI/
+// destination, or binding kernel repairs into the OpenCore configuration. A post script is not
+// known either way and answers false. After the snapshot a completed ESP post is not kept but run
+// again (prepare): the ESP is the one place a person may have restored between runs -- the
+// 2026-12-30 container run wrote Tahoe's EFI/OC, the person restored it, and the recorded-complete
+// opencore-generic had left nothing in EFI/OC-GoldenGate. Running them again is safe: every ESP
+// post sets or deduplicates its config.plist entries (Kernel.Add, Kernel.Patch by comment,
+// boot-args, NVRAM delete lists), replaces the kexts it installs, and keeps an identity already
+// present, and they run again in set order, so the last writer still wins as in a whole run.
+func (a *assembler) writesESP(it item) bool {
+	if it.kind == "post" && a.config != nil && a.config.kitDir != "" {
+		if op, ok := producer.Default().PostOp(it.recipe); ok {
+			if p, found := producer.Default().Get(op); found && slices.Contains(p.Spec().Writes, "esp") {
+				return true
+			}
+		}
+	}
+	if it.kind != "schema3" && it.kind != "schema3-late" {
+		return false
+	}
+	p := a.schema3Patch(it.recipe)
+	if p == nil {
+		return false
+	}
+	if volumeKeyForPatch(p) == "esp" {
+		return true
+	}
+	efi := func(dest string) bool {
+		clean := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(dest)), "/")
+		return clean == "EFI" || strings.HasPrefix(clean, "EFI/")
+	}
+	for _, m := range p.Mkdir {
+		if efi(m.Path) {
+			return true
+		}
+	}
+	for _, ins := range p.Install {
+		if efi(ins.To) {
+			return true
+		}
+	}
+	for _, ed := range p.Edit {
+		if efi(ed.Path) {
+			return true
+		}
+	}
+	for _, rm := range p.Remove {
+		if efi(rm.Path) {
+			return true
+		}
+	}
+	return a.patchHasLateOp(it.recipe, schema3.LateOCBindKernelRepairs)
+}
 
 // keepESP reports whether the ESP is shared with the running system (a container target).
 func (a *assembler) keepESP() bool {

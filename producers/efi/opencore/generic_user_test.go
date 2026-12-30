@@ -148,13 +148,21 @@ func TestGeneric(t *testing.T) {
 	if gotProd, _ := getDotted(got, "PlatformInfo.Generic.SystemProductName").(string); gotProd != genericProduct {
 		t.Errorf("product = %q", gotProd)
 	}
-	// Second run keeps identity
+	// Second run keeps identity and is idempotent byte for byte: a resumed run after the
+	// snapshot runs the ESP posts again over their own work (or over a restored ESP).
 	line2, err := genericTo(esp, esp, refRoot, tarPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(line2, "identity kept") {
 		t.Errorf("second run did not keep identity: %s", line2)
+	}
+	raw2, err := esp.ReadFile(Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, raw2) {
+		t.Errorf("second run changed the config:\n%s\n---\n%s", raw, raw2)
 	}
 }
 
