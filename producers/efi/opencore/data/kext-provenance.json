@@ -31,6 +31,16 @@
   "release": "https://github.com/acidanthera/AirportBrcmFixup/releases/tag/2.2.1 (executable byte-identical to the release zip)",
   "source": "https://github.com/dortania/OpenCore-Legacy-Patcher/blob/3.0.0-rc.5/payloads/Kexts/Acidanthera/AirportBrcmFixup-v2.2.1-RELEASE.zip"
  },
+ "AirportItlwm.kext": {
+  "files": {
+   "Contents/Info.plist": "b42fd6a940e5abf12e006d9b5be988e5bc27913107b3fedf13c683dd131acbf8",
+   "Contents/MacOS/AirportItlwm": "391564b581ffc202ff6311234569dd3843c1591040d9b6c288d1d6f22864e646"
+  },
+  "kind": "caller-selected",
+  "note": "minhnhan-tran Golden Gate build of AirportItlwm 2.7.115; release zip SHA256 eb5b79a155d4855f677e6bc670175bf1c7ab2c845f198284165f481224134f5a pinned and verified by GoldenGate-Patcher before install (2026-12-30)",
+  "release": "https://github.com/minhnhan-tran/AirportItlwm/releases/tag/v2.7.115-alpha",
+  "source": "https://github.com/minhnhan-tran/AirportItlwm/releases/download/v2.7.115-alpha/AirportItlwm-Golden-Gate-v2.7.115-RELEASE-alpha-8ed6928.zip"
+ },
  "AppleIntelCPUPowerManagement.kext": {
   "files": {
    "Contents/Info.plist": "03cc6a5f4deae96bdd9ea2089849e49824c0209ec4b43c7f72ca246d9d69b0d1",
