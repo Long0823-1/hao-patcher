@@ -111,8 +111,10 @@ func (a *assembler) guardGoldenGateOC() error {
 	if err != nil || !cfg.Mode().IsRegular() {
 		return fmt.Errorf("container target: %s/config.plist is missing or not a regular file; refusing to write OpenCore settings", goldenGateOCDir)
 	}
-	if tahoe, err := os.Lstat(filepath.Join(esp, filepath.FromSlash(tahoeOCDir))); err == nil && os.SameFile(st, tahoe) {
-		return fmt.Errorf("container target: %s is the running system's %s; refusing to write its OpenCore settings", goldenGateOCDir, tahoeOCDir)
+	for _, dir := range tahoeOCDirs {
+		if tahoe, err := os.Lstat(filepath.Join(esp, filepath.FromSlash(dir))); err == nil && os.SameFile(st, tahoe) {
+			return fmt.Errorf("container target: %s is the running system's %s; refusing to write its OpenCore settings", goldenGateOCDir, dir)
+		}
 	}
 	return nil
 }
@@ -122,19 +124,36 @@ func (a *assembler) goldenGateOCPath() string {
 	return filepath.Join(a.mounts["esp"], filepath.FromSlash(goldenGateOCDir))
 }
 
+// tahoeOCDirs are where the running system's OpenCore may live on a shared ESP, in order:
+// EFI/OC-Tahoe when a rEFInd shim occupies EFI/OC (the caller's layout since 2026-12-30, when
+// reading only EFI/OC found the shim, no config.plist, and the audit stopped on Tahoe's own
+// SSDT-ALS0.aml as unexplained), else EFI/OC itself.
+var tahoeOCDirs = []string{"EFI/OC-Tahoe", tahoeOCDir}
+
 // inheritedOCConfig is the running system's OpenCore configuration, read only: the choices the
 // Golden Gate configuration inherited from it (its SSDTs among them) are the person's own, as
 // config-yours.plist's are on a disk of hao's own, so the audit records no reason for them.
-// Nil when there is none to read.
+// Nil when there is none to read. The Golden Gate directory itself is never the source: a
+// configuration cannot inherit from itself.
 func (a *assembler) inheritedOCConfig() []byte {
 	if !a.keepESP() || a.mounts["esp"] == "" {
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(a.mounts["esp"], filepath.FromSlash(tahoeOCDir), "config.plist"))
-	if err != nil {
-		return nil
+	gg := a.goldenGateOCPath()
+	for _, dir := range tahoeOCDirs {
+		p := filepath.Join(a.mounts["esp"], filepath.FromSlash(dir))
+		st, err := os.Lstat(p)
+		if err != nil || st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+			continue
+		}
+		if gst, err := os.Lstat(gg); err == nil && os.SameFile(st, gst) {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(p, "config.plist")); err == nil {
+			return b
+		}
 	}
-	return b
+	return nil
 }
 
 // espViewDir is the directory a post producer reads as the ESP. On a shared ESP it is a private

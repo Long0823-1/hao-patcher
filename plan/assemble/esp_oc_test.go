@@ -79,6 +79,33 @@ func TestGoldenGateOCGuard(t *testing.T) {
 	must(t, a.guardGoldenGateOC())
 }
 
+// The inherited (Tahoe) configuration the audit exempts: EFI/OC before the rEFInd shim layout,
+// EFI/OC-Tahoe after it (EFI/OC then holds only the shim and no config.plist -- reading only
+// EFI/OC returned nil and the audit stopped on Tahoe's own SSDT-ALS0.aml, 2026-12-30).
+func TestInheritedOCConfigLayouts(t *testing.T) {
+	esp, a := sharedESP(t)
+	if got := string(a.inheritedOCConfig()); got != "tahoe-config" {
+		t.Fatalf("EFI/OC layout: %q", got)
+	}
+	// rEFInd shim layout: Tahoe renamed to OC-Tahoe, EFI/OC is the shim.
+	must(t, os.Rename(filepath.Join(esp, "EFI/OC"), filepath.Join(esp, "EFI/OC-Tahoe")))
+	must(t, os.MkdirAll(filepath.Join(esp, "EFI/OC"), 0o755))
+	must(t, os.WriteFile(filepath.Join(esp, "EFI/OC/refind.conf"), []byte("shim"), 0o644))
+	if got := string(a.inheritedOCConfig()); got != "tahoe-config" {
+		t.Fatalf("OC-Tahoe layout: %q", got)
+	}
+	// Neither present: nil, and the Golden Gate config is never its own inheritance.
+	must(t, os.RemoveAll(filepath.Join(esp, "EFI/OC-Tahoe")))
+	if got := a.inheritedOCConfig(); got != nil {
+		t.Fatalf("no Tahoe config: %q", got)
+	}
+	// A non-container target has no shared ESP and inherits nothing.
+	a.target = &imageTarget{}
+	if got := a.inheritedOCConfig(); got != nil {
+		t.Fatalf("image target: %q", got)
+	}
+}
+
 func TestRemapESPDelta(t *testing.T) {
 	stage := t.TempDir()
 	p := filepath.Join(stage, "EFI/OC/config.plist")
