@@ -1356,7 +1356,7 @@ func (a *assembler) exportEFI(ctx context.Context, rep *work.Report) error {
 		if err := os.MkdirAll(filepath.Join(payload, "EFI"), 0o755); err != nil {
 			return err
 		}
-		if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.goldenGateOCPath(), filepath.Join(payload, filepath.FromSlash(tahoeOCDir)))...); err != nil {
+		if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.goldenGateOCPath(), filepath.Join(payload, filepath.FromSlash(postOCDir)))...); err != nil {
 			return err
 		}
 	} else if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.mounts["esp"], payload)...); err != nil {

@@ -323,7 +323,7 @@ func (a *assembler) posts(ctx context.Context, rep *work.Report) error {
 			return err
 		}
 		env["ESP"] = shim
-		a.cmd.say("container target: OpenCore posts write " + goldenGateOCDir + " only; the running system's " + tahoeOCDir + " is untouched")
+		a.cmd.say("container target: OpenCore posts write " + goldenGateOCDir + " only; the running system's OpenCore is untouched")
 	}
 	if err := a.ensureStockBaseline(ctx, "data", delta.PartData); err != nil {
 		return err

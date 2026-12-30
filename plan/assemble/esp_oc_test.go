@@ -94,6 +94,16 @@ func TestInheritedOCConfigLayouts(t *testing.T) {
 	if got := string(a.inheritedOCConfig()); got != "tahoe-config" {
 		t.Fatalf("OC-Tahoe layout: %q", got)
 	}
+	// Both holding a config.plist is ambiguous: never silently prefer one. The guard
+	// refuses before any write and inheritance is nil (the audit fails closed).
+	must(t, os.WriteFile(filepath.Join(esp, "EFI/OC/config.plist"), []byte("other-config"), 0o644))
+	if got := a.inheritedOCConfig(); got != nil {
+		t.Fatalf("ambiguous layout inherited: %q", got)
+	}
+	if err := a.guardGoldenGateOC(); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("ambiguous layout guard: %v", err)
+	}
+	must(t, os.Remove(filepath.Join(esp, "EFI/OC/config.plist")))
 	// Neither present: nil, and the Golden Gate config is never its own inheritance.
 	must(t, os.RemoveAll(filepath.Join(esp, "EFI/OC-Tahoe")))
 	if got := a.inheritedOCConfig(); got != nil {

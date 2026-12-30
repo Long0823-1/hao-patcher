@@ -15,16 +15,20 @@ import (
 	"github.com/lythka/hao/plan/schema3"
 )
 
-// A container target assembles beside the running system on a shared ESP: EFI/OC is the running
-// system's (Tahoe's) OpenCore and must never be written, and EFI/BOOT is its boot path. The caller
-// prepares EFI/OC-GoldenGate (a slim OpenCore derived from Tahoe's, chainloaded from it) before
+// A container target assembles beside the running system on a shared ESP: the running system's
+// (Tahoe's) OpenCore -- EFI/OC before the rEFInd entry, EFI/OC-Tahoe after it, resolved only by
+// tahoeOCPath below -- must never be written, and EFI/BOOT is its boot path. The caller
+// prepares EFI/OC-GoldenGate (a slim OpenCore derived from Tahoe's) before
 // assembly; every OpenCore post then reads and writes that directory and nothing else on the ESP.
 // Posts are written against EFI/OC, so the assembler presents them a view in which EFI/OC is a copy
 // of EFI/OC-GoldenGate, and remaps their staged outputs and schema3 paths back onto
 // EFI/OC-GoldenGate before anything is applied. A destination outside EFI/OC stops the run before
 // any write instead of landing on Tahoe's side.
 const (
-	tahoeOCDir      = "EFI/OC"
+	// postOCDir is the path posts are written against. On a shared ESP it is only ever a
+	// private view of goldenGateOCDir (espViewDir/espShimDir), never Tahoe's directory,
+	// even though Tahoe's tree also lives at EFI/OC in the initial layout.
+	postOCDir       = "EFI/OC"
 	goldenGateOCDir = "EFI/OC-GoldenGate"
 )
 
@@ -116,6 +120,9 @@ func (a *assembler) guardGoldenGateOC() error {
 			return fmt.Errorf("container target: %s is the running system's %s; refusing to write its OpenCore settings", goldenGateOCDir, dir)
 		}
 	}
+	if _, ambiguous := a.tahoeOCPath(); ambiguous {
+		return fmt.Errorf("container target: both %s and %s hold a config.plist; which is the running system's OpenCore is ambiguous, refusing to write OpenCore settings", tahoeOCDirs[0], tahoeOCDirs[1])
+	}
 	return nil
 }
 
@@ -124,24 +131,22 @@ func (a *assembler) goldenGateOCPath() string {
 	return filepath.Join(a.mounts["esp"], filepath.FromSlash(goldenGateOCDir))
 }
 
-// tahoeOCDirs are where the running system's OpenCore may live on a shared ESP, in order:
+// tahoeOCDirs are the only places the running system's OpenCore may live on a shared ESP:
 // EFI/OC-Tahoe when a rEFInd shim occupies EFI/OC (the caller's layout since 2026-12-30, when
 // reading only EFI/OC found the shim, no config.plist, and the audit stopped on Tahoe's own
-// SSDT-ALS0.aml as unexplained), else EFI/OC itself.
-var tahoeOCDirs = []string{"EFI/OC-Tahoe", tahoeOCDir}
+// SSDT-ALS0.aml as unexplained), else EFI/OC itself (the initial layout). tahoeOCPath is the
+// single resolver; nothing else may guess between them.
+var tahoeOCDirs = []string{"EFI/OC-Tahoe", postOCDir}
 
-// inheritedOCConfig is the running system's OpenCore configuration, read only: the choices the
-// Golden Gate configuration inherited from it (its SSDTs among them) are the person's own, as
-// config-yours.plist's are on a disk of hao's own, so the audit records no reason for them.
-// Nil when there is none to read. The Golden Gate directory itself is never the source: a
-// configuration cannot inherit from itself.
-func (a *assembler) inheritedOCConfig() []byte {
-	if !a.keepESP() || a.mounts["esp"] == "" {
-		return nil
-	}
+// tahoeOCPath resolves the running system's OpenCore directory on the shared ESP: the one
+// candidate that is a real directory holding a config.plist and is not the Golden Gate
+// directory itself. Exactly one candidate may qualify -- the initial layout qualifies EFI/OC
+// only (no OC-Tahoe), the rEFInd layout EFI/OC-Tahoe only (the shim has no config.plist).
+// Both qualifying is ambiguous (reported, never silently preferred); none qualifying is "".
+func (a *assembler) tahoeOCPath() (dir string, ambiguous bool) {
 	gg := a.goldenGateOCPath()
-	for _, dir := range tahoeOCDirs {
-		p := filepath.Join(a.mounts["esp"], filepath.FromSlash(dir))
+	for _, cand := range tahoeOCDirs {
+		p := filepath.Join(a.mounts["esp"], filepath.FromSlash(cand))
 		st, err := os.Lstat(p)
 		if err != nil || st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
 			continue
@@ -149,11 +154,38 @@ func (a *assembler) inheritedOCConfig() []byte {
 		if gst, err := os.Lstat(gg); err == nil && os.SameFile(st, gst) {
 			continue
 		}
-		if b, err := os.ReadFile(filepath.Join(p, "config.plist")); err == nil {
-			return b
+		cfg, err := os.Lstat(filepath.Join(p, "config.plist"))
+		if err != nil || !cfg.Mode().IsRegular() {
+			continue
 		}
+		if dir != "" {
+			return "", true
+		}
+		dir = cand
 	}
-	return nil
+	return dir, false
+}
+
+// inheritedOCConfig is the running system's OpenCore configuration, read only: the choices the
+// Golden Gate configuration inherited from it (its SSDTs among them) are the person's own, as
+// config-yours.plist's are on a disk of hao's own, so the audit records no reason for them.
+// Nil when there is none to read, and nil when the layout is ambiguous: inheriting from a
+// guessed directory would exempt unexplained settings, so the audit fails closed instead.
+// The Golden Gate directory itself is never the source (tahoeOCPath excludes it): a
+// configuration cannot inherit from itself.
+func (a *assembler) inheritedOCConfig() []byte {
+	if !a.keepESP() || a.mounts["esp"] == "" {
+		return nil
+	}
+	dir, ambiguous := a.tahoeOCPath()
+	if ambiguous || dir == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(a.mounts["esp"], filepath.FromSlash(dir), "config.plist"))
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // espViewDir is the directory a post producer reads as the ESP. On a shared ESP it is a private
@@ -175,7 +207,7 @@ func (a *assembler) espViewDir() (string, func(), error) {
 		return "", nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
-	if err := copyTreePlain(a.goldenGateOCPath(), filepath.Join(dir, filepath.FromSlash(tahoeOCDir))); err != nil {
+	if err := copyTreePlain(a.goldenGateOCPath(), filepath.Join(dir, filepath.FromSlash(postOCDir))); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("container target: reading %s: %w", goldenGateOCDir, err)
 	}
@@ -224,7 +256,7 @@ func (a *assembler) espShimDir() (string, error) {
 		base = os.TempDir()
 	}
 	dir := filepath.Join(base, "esp-shim")
-	link := filepath.Join(dir, filepath.FromSlash(tahoeOCDir))
+	link := filepath.Join(dir, filepath.FromSlash(postOCDir))
 	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 		return "", err
 	}
@@ -246,10 +278,10 @@ func (a *assembler) espShimDir() (string, error) {
 func remapOCPath(p string) (string, bool) {
 	p = path.Clean("/" + strings.TrimPrefix(filepath.ToSlash(p), "/"))
 	p = strings.TrimPrefix(p, "/")
-	if p == tahoeOCDir {
+	if p == postOCDir {
 		return goldenGateOCDir, true
 	}
-	if rest, ok := strings.CutPrefix(p, tahoeOCDir+"/"); ok && rest != "" {
+	if rest, ok := strings.CutPrefix(p, postOCDir+"/"); ok && rest != "" {
 		return goldenGateOCDir + "/" + rest, true
 	}
 	return "", false
@@ -267,7 +299,7 @@ func remapESPDelta(d *delta.Delta, stageDir string) error {
 			return fmt.Errorf("container target: post %s would write %s, outside %s; refusing before any ESP write", e.Patch, e.Path, goldenGateOCDir)
 		}
 	}
-	staged := filepath.Join(stageDir, filepath.FromSlash(tahoeOCDir))
+	staged := filepath.Join(stageDir, filepath.FromSlash(postOCDir))
 	if _, err := os.Lstat(staged); err == nil {
 		dst := filepath.Join(stageDir, filepath.FromSlash(goldenGateOCDir))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
