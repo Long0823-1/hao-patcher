@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lythka/hao/core/delta"
 	"github.com/lythka/hao/core/pyjson"
 	"github.com/lythka/hao/core/work"
-	"github.com/lythka/hao/core/delta"
-	"github.com/lythka/hao/plan/schema3"
 	"github.com/lythka/hao/plan/jobs"
+	"github.com/lythka/hao/plan/schema3"
 )
 
 // These tests run the build's own loop with layers that do next to nothing: the order, the record, and what a failure or a
@@ -297,8 +297,14 @@ func TestTheKitIsCheckedBeforeAnythingElse(t *testing.T) {
 }
 
 func TestAWorkFolderThatIsThereBelongsToAnotherRun(t *testing.T) {
+	// An empty work folder holds nothing of another run and is taken over.
+	b, _, _ := loopBuild(t)
+	must(t, os.MkdirAll(b.Config.Work, 0o755))
+	must(t, began(t, b))
+	// A folder with files hao cannot confirm are an earlier run's is refused untouched, before any command.
 	b, f, _ := loopBuild(t)
 	must(t, os.MkdirAll(b.Config.Work, 0o755))
+	must(t, os.WriteFile(filepath.Join(b.Config.Work, "notes.txt"), []byte("mine"), 0o644))
 	if err := began(t, b); err == nil || len(f.calls) != 0 {
 		t.Fatalf("got %v", err)
 	}
@@ -387,14 +393,14 @@ func TestResumePoint(t *testing.T) {
 		}
 		return "at " + Layers[i].Name
 	}
-	for _, name := range []string{"boot-and-esp", "hardware", "cache-build", "posts"} {
+	for _, name := range []string{"group-volumes", "boot-and-esp", "hardware", "cache-build", "posts"} {
 		if got := at(priorAt(t, "/local-a", name), false); got != "at "+name {
 			t.Errorf("%s: %s", name, got)
 		}
 	}
-	for _, name := range []string{"layout", "golden-system", "group-volumes", "golden-finalize", "recipes", "cache-install", "snapshot", "efi-bundle"} {
+	for _, name := range []string{"layout", "golden-system", "golden-finalize", "recipes", "cache-install", "snapshot", "efi-bundle"} {
 		if got := at(priorAt(t, "/local-a", name), false); !strings.Contains(got, "stopped in step "+name+", which cannot be run again") ||
-			!strings.HasSuffix(got, "resumable: cache-build, boot-and-esp, hardware, posts") {
+			!strings.HasSuffix(got, "resumable: group-volumes, cache-build, boot-and-esp, hardware, posts") {
 			t.Errorf("%s: %s", name, got)
 		}
 	}

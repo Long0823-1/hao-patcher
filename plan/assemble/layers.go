@@ -132,6 +132,8 @@ type assembler struct {
 	work     string
 
 	mounts      map[string]string
+	mountHome   map[string]string // where this run mounts each volume itself; a borrowed mount may move mounts[key] away from it
+	borrowed    map[string]bool   // mounts somebody else made (the ESP at /Volumes/EFI): used as found, never unmounted here
 	devices     map[string]string
 	deviceOrder []string
 	uuids       map[string]string
@@ -150,7 +152,7 @@ type assembler struct {
 	schema3Plan    *schema3.PlanResult // verified schema: 3 patch plan (primary overlay-free path)
 	schema3ByID    map[string]*schema3.Patch
 	stockManifests map[delta.Part]*delta.StockManifest // loaded or pre-mutation captured baselines per part
-	deltas         *delta.Ledger // per-part 7-part delta ledger written to work/deltas/
+	deltas         *delta.Ledger                       // per-part 7-part delta ledger written to work/deltas/
 	finish         []string
 	after          bool            // going on after the snapshot
 	kept           map[string]bool // post steps a failed run completed: not run again
@@ -264,11 +266,13 @@ func (b *Build) prepare() (*assembler, int, error) {
 	if img, ok := target.(*imageTarget); ok {
 		img.darwin = b.darwin
 	}
-	a := &assembler{checkKit: check, build: b, config: config, target: target, work: config.Work, mounts: map[string]string{}, devices: map[string]string{},
+	a := &assembler{checkKit: check, build: b, config: config, target: target, work: config.Work, mounts: map[string]string{},
+		mountHome: map[string]string{}, borrowed: map[string]bool{}, devices: map[string]string{},
 		uuids: map[string]string{}, roots: map[string]*os.Root{}, owners: map[string]*pyjson.Object{}, manifests: pyjson.New(), kept: map[string]bool{},
 		deltas: delta.NewLedger("", "", config.Name), after: b.AfterSnapshot}
 	for _, k := range volumeKeys {
 		a.mounts[k] = filepath.Join(config.Work, "mnt", k)
+		a.mountHome[k] = a.mounts[k]
 	}
 	if a.finish, err = finishKinds(config); err != nil {
 		return nil, 0, err
@@ -349,8 +353,16 @@ func (b *Build) Run(run *jobs.Run) (err error) {
 	if err := os.MkdirAll(filepath.Dir(a.work), 0o755); err != nil {
 		return refused(err)
 	}
-	if err := claimWorkFolder(a.work, func(s string) { run.Log(work.Info, s) }); err != nil {
+	aside, err := claimWorkFolder(a.work, func(s string) { run.Log(work.Info, s) })
+	if err != nil {
 		return refused(err)
+	}
+	if aside != "" && b.Prior != nil && samePath(b.Prior.Work, a.work) {
+		// Resuming from this very folder (hao-assemble's automatic resume): the failed run's record and
+		// set-id.json moved aside with it, and the resumed run reads them there, in a fresh work folder.
+		prior := *b.Prior
+		prior.Work = aside
+		b.Prior = &prior
 	}
 	a.cmd = &commands{runner: b.Runner, work: a.work, now: b.now, say: func(s string) { run.Log(work.Info, s) }}
 	a.started = b.now().UTC().Format("2006-01-02T15:04:05.000000+00:00")
@@ -682,7 +694,8 @@ func (a *assembler) unmountClean(ctx context.Context, what string) error {
 	return err
 }
 
-// close unmounts everything in reverse order and gives the target back. It returns what could not be put back.
+// close unmounts everything this run mounted itself, in reverse order, and gives the target back. A borrowed
+// mount (the ESP as the user keeps it mounted) is left exactly as found. It returns what could not be put back.
 func (a *assembler) close(ctx context.Context) []string {
 	var errs []string
 	a.rootMu.Lock()
@@ -692,6 +705,10 @@ func (a *assembler) close(ctx context.Context) []string {
 	clear(a.roots)
 	a.rootMu.Unlock()
 	for _, key := range slices.Backward(slices.Clone(a.mounted)) {
+		if a.borrowed[key] {
+			a.unmounted(key)
+			continue
+		}
 		if err := a.unmountClean(ctx, a.mounts[key]); err != nil {
 			errs = append(errs, err.Error())
 			continue
@@ -708,6 +725,7 @@ func (a *assembler) close(ctx context.Context) []string {
 
 func (a *assembler) unmounted(key string) {
 	a.mounted = slices.DeleteFunc(a.mounted, func(k string) bool { return k == key })
+	delete(a.borrowed, key)
 	a.rootMu.Lock()
 	if r := a.roots[key]; r != nil {
 		r.Close()

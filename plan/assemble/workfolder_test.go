@@ -28,14 +28,17 @@ func TestClaimWorkFolderMovesEarlierRunAside(t *testing.T) {
 	work := filepath.Join(t.TempDir(), "work")
 	writePriorRecord(t, work, "failed")
 	var said []string
-	if err := claimWorkFolder(work, func(s string) { said = append(said, s) }); err != nil {
+	aside, err := claimWorkFolder(work, func(s string) { said = append(said, s) })
+	if err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(work)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("fresh work folder: entries=%v err=%v", entries, err)
 	}
-	aside := work + ".previous-20261230-011855-000000+00:00"
+	if aside == "" {
+		t.Fatal("claimWorkFolder returned no aside folder")
+	}
 	if _, err := os.Stat(filepath.Join(aside, "build.json")); err != nil {
 		// the stamp's exact shape is not the point; find the moved folder
 		matches, _ := filepath.Glob(work + ".previous-*")
@@ -49,7 +52,7 @@ func TestClaimWorkFolderMovesEarlierRunAside(t *testing.T) {
 	}
 	// and again: a second failure moves aside without colliding with the first
 	writePriorRecord(t, work, "failed")
-	if err := claimWorkFolder(work, nil); err != nil {
+	if _, err := claimWorkFolder(work, nil); err != nil {
 		t.Fatal(err)
 	}
 	if matches, _ := filepath.Glob(work + ".previous-*"); len(matches) != 2 {
@@ -65,7 +68,7 @@ func TestClaimWorkFolderRefusesUnrelatedFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "notes.txt"), []byte("mine"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := claimWorkFolder(work, nil)
+	_, err := claimWorkFolder(work, nil)
 	if err == nil || !strings.Contains(err.Error(), "cannot confirm") {
 		t.Fatalf("unrelated files refused: %v", err)
 	}
@@ -76,14 +79,14 @@ func TestClaimWorkFolderRefusesUnrelatedFiles(t *testing.T) {
 
 func TestClaimWorkFolderEmptyAndFresh(t *testing.T) {
 	dir := t.TempDir()
-	if err := claimWorkFolder(filepath.Join(dir, "work"), nil); err != nil {
+	if _, err := claimWorkFolder(filepath.Join(dir, "work"), nil); err != nil {
 		t.Fatal(err)
 	}
 	empty := filepath.Join(dir, "empty")
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := claimWorkFolder(empty, nil); err != nil {
+	if _, err := claimWorkFolder(empty, nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -35,7 +35,8 @@ type world struct {
 	grouped         bool
 	systemCopied    bool
 	displacePreboot bool
-	esp             string
+	esp             string            // where the ESP's files are (its last mount point; they persist unmounted)
+	espMount        string            // where the ESP is mounted now, "" when it is not
 	attachedRO      map[string]string // device -> mount point for diskutil image attach
 	snapshots       []any
 	sealed          any
@@ -60,7 +61,8 @@ func newWorld(t *testing.T, c *Config) *world {
 
 func (w *world) row(v *fakeVolume) map[string]any {
 	row := map[string]any{"DeviceIdentifier": v.device, "VolumeUUID": v.uuid, "APFSVolumeUUID": v.uuid, "Name": v.name,
-		"Roles": toList(v.roles), "MountPoint": v.mount, "WritableVolume": v.writable, "APFSContainerReference": "disk71"}
+		"VolumeName": v.name,
+		"Roles":      toList(v.roles), "MountPoint": v.mount, "WritableVolume": v.writable, "APFSContainerReference": "disk71"}
 	if v.group != "" {
 		row["APFSVolumeGroupID"] = v.group
 	}
@@ -212,7 +214,7 @@ func (w *world) answer(c Call) ([]byte, error) {
 					return nil, err
 				}
 			}
-			w.esp = point
+			w.esp, w.espMount = point, point
 		}
 	case has(a, "diskutil", "apfs", "listSnapshots", "-plist"):
 		return plistBytes(map[string]any{"Snapshots": w.snapshots}), nil
@@ -222,7 +224,7 @@ func (w *world) answer(c Call) ([]byte, error) {
 				return nil, err
 			}
 		}
-		w.esp = last
+		w.esp, w.espMount = last, last
 	case has(a, "diskutil", "enableOwnership") && filepath.Base(last) == "esp":
 		t.Error("FAT EFI volume does not support Unix ownership")
 	case has(a, "diskutil", "unmount"):
@@ -230,6 +232,9 @@ func (w *world) answer(c Call) ([]byte, error) {
 			if last == v.device || last == v.mount {
 				v.mount = ""
 			}
+		}
+		if last == w.espMount || last == "/dev/disk70s1" || last == "disk70s1" {
+			w.espMount = "" // the files stay where they were, as on the partition
 		}
 	case has(a, "diskutil", "apfs", "updatePreboot"):
 		if v := w.volume(func(v *fakeVolume) bool { return slices.Contains(v.roles, "Preboot") }); w.displacePreboot && v != nil {
@@ -243,6 +248,10 @@ func (w *world) answer(c Call) ([]byte, error) {
 			return a[3] == v.device || a[3] == v.uuid || (v.mount != "" && samePath(a[3], v.mount))
 		})
 		if v == nil {
+			if a[3] == "/dev/disk70s1" || a[3] == "disk70s1" { // the image's ESP partition
+				return plistBytes(map[string]any{"DeviceIdentifier": "disk70s1", "VolumeName": "EFI",
+					"Content": "Microsoft Basic Data", "FilesystemType": "msdos", "MountPoint": w.espMount}), nil
+			}
 			return nil, failed{a} // diskutil: no such disk or volume
 		}
 		return plistBytes(w.row(v)), nil

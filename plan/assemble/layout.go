@@ -896,8 +896,14 @@ func upperGroups(s topologyState) topologyState {
 }
 
 // groupVolumes makes Data in a group with System, then Preboot, Recovery and VM, mounts them and the ESP, and writes the
-// volumes' UUIDs where the recipes read them.
+// volumes' UUIDs where the recipes read them. It is idempotent over volumes already made: a resumed run adopts the
+// failed run's five volumes before this layer (adoptGroupVolumes), and this layer then only mounts what is not
+// mounted and records the UUIDs, making nothing again. A container holding anything else than the sole System
+// volume or those five is refused, never written over.
 func (a *assembler) groupVolumes(ctx context.Context, _ *work.Report) error {
+	if done, err := a.finishExistingGroupVolumes(ctx); err != nil || done {
+		return err
+	}
 	if err := a.groupData(ctx); err != nil {
 		return err
 	}
@@ -918,21 +924,56 @@ func (a *assembler) groupVolumes(ctx context.Context, _ *work.Report) error {
 	if err := a.mount(ctx, "esp"); err != nil {
 		return err
 	}
-	text := ""
-	for _, v := range uuidVariables {
-		info, err := a.cmd.plist(ctx, "diskutil", "info", "-plist", a.devices[v.key])
-		if err != nil {
-			return err
-		}
-		uuid := info.Str("VolumeUUID")
-		if uuid == "" || (a.uuids[v.key] != "" && !strings.EqualFold(uuid, a.uuids[v.key])) {
-			return fmt.Errorf("the %s volume's UUID is %q now and was %q when it was made", v.key, uuid, a.uuids[v.key])
-		}
-		a.uuids[v.key] = uuid
-		a.environment[v.variable] = uuid
-		text += v.variable + "=" + shellQuote(uuid) + "\n"
+	return a.recordUUIDs(ctx)
+}
+
+// finishExistingGroupVolumes completes group-volumes over volumes that already exist, when the container holds
+// exactly the five this layer makes, verified as adoptGroupVolumes verifies them. It reports false when the
+// container holds only the System volume, which is where a fresh run's group-volumes starts.
+func (a *assembler) finishExistingGroupVolumes(ctx context.Context) (bool, error) {
+	info, err := a.containerInfo(ctx)
+	if err != nil {
+		return false, err
 	}
-	a.environment["GRP"] = a.group
-	text += "GRP=" + shellQuote(a.group) + "\nNAME=" + shellQuote(a.config.Name) + "\n"
-	return os.WriteFile(filepath.Join(a.work, "uuids.env"), []byte(text), 0o644)
+	if len(info.List("Volumes")) == 1 {
+		return false, nil
+	}
+	found, err := a.verifyGroupVolumes(ctx, info, a.group)
+	if err != nil {
+		return false, err
+	}
+	for _, kv := range groupVolumeKeys {
+		device, uuid := found[kv.key].Str("DeviceIdentifier"), uuidOf(found[kv.key])
+		if was := a.devices[kv.key]; was != "" && was != device {
+			return false, fmt.Errorf("the %s volume is %s, not %s as adopted: refusing", kv.key, device, was)
+		}
+		if was := a.uuids[kv.key]; was != "" && !strings.EqualFold(was, uuid) {
+			return false, fmt.Errorf("the %s volume's UUID is %s, not %s as adopted: refusing", kv.key, uuid, was)
+		}
+	}
+	if a.devices == nil {
+		a.devices = map[string]string{}
+	}
+	if a.uuids == nil {
+		a.uuids = map[string]string{}
+	}
+	a.container = info.Str("ContainerReference")
+	for _, kv := range groupVolumeKeys {
+		a.setDevice(kv.key, found[kv.key].Str("DeviceIdentifier"))
+		a.uuids[kv.key] = uuidOf(found[kv.key])
+	}
+	a.setDevice("esp", espDevice(a.target))
+	if a.group == "" {
+		a.group = uuidOf(found["data"])
+	}
+	for _, key := range volumeKeys {
+		if err := a.mount(ctx, key); err != nil {
+			return false, err
+		}
+	}
+	if err := a.recordUUIDs(ctx); err != nil {
+		return false, err
+	}
+	a.cmd.say("group-volumes: the five volumes already exist and agree; nothing was made again")
+	return true, nil
 }

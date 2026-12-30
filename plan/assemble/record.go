@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lythka/hao/plan/sys"
-	"github.com/lythka/hao/core/work"
 	"github.com/lythka/hao/core/pyjson"
+	"github.com/lythka/hao/core/work"
+	"github.com/lythka/hao/plan/sys"
 )
 
 // build.json is the record of a run, with golden-image.py's fields: what was configured, every step and command, the
@@ -21,8 +21,13 @@ import (
 
 // resumable are the layers a failed run can be continued at, and why running them again over what the failed attempt left
 // is safe. The layers before one must all have completed. Every other layer edits files in place (the recipes, the
-// snapshot, the posts) or makes the volumes (layout, group-volumes): those start from an empty disk.
+// snapshot, the posts) or makes the disk (layout, golden-system): those start from an empty disk. group-volumes is
+// continued only by adopting the volumes the failed run already made, verified against its record (adoptGroupVolumes):
+// a container that does not agree with the record is refused, never written over.
 var resumable = map[string]string{
+	"group-volumes": "only when the record and the container agree exactly (layout and golden-system complete, " +
+		"the five volumes System/Data/Preboot/Recovery/VM with their names, Data's UUID the recorded group): " +
+		"the volumes are adopted as they are and nothing is made or erased again",
 	"cache-build":  "reads prepared target views and writes only private cache scratch on Data; verified output is reused",
 	"boot-and-esp": "install-role writes into a group folder removed first; the ESP copy writes the same files again",
 	"hardware":     "OCLP's install_new_file replaces each destination; RSRRepair and the record plist are rewritten",
@@ -31,7 +36,7 @@ var resumable = map[string]string{
 }
 
 // resumableOrder is resumable's order in the refusal's text.
-var resumableOrder = []string{"cache-build", "boot-and-esp", "hardware", "posts"}
+var resumableOrder = []string{"group-volumes", "cache-build", "boot-and-esp", "hardware", "posts"}
 
 // afterSnapshot are the layers a run that failed after its snapshot continues at, and why that is safe.
 var afterSnapshot = []string{"posts", "efi-bundle"}
@@ -119,9 +124,34 @@ func (p *Prior) snapshotRecorded() bool {
 }
 
 // notCompared are the keys a resumed run may have differently: the work folder, the image (the failed run's is used) and
-// the disk's name, which can change between starts. A resumed run finds the failed run's volumes by UUID in the named
-// disk's container, and refuses a disk that does not hold them.
-var notCompared = []string{"work", "image", "disk", "confirm_disk", "disk_identity"}
+// the disk's name, which can change between starts. A container target's names are disk numbers too: the container,
+// its confirmation and the ESP partition may all be renumbered between starts (the ESP keeps its partition index,
+// which ResumePoint checks). A resumed run finds the failed run's volumes by UUID in the named disk's container, and
+// refuses a disk that does not hold them.
+var notCompared = []string{"work", "image", "disk", "confirm_disk", "disk_identity",
+	"container", "confirm_container", "esp_partition"}
+
+// targetKind is a configuration's target: "container", "disk" or "image", by which name it carries.
+func targetKind(c *pyjson.Object) string {
+	// A legacy record may carry a disk name beside its image; the image is the target it assembled into.
+	switch {
+	case c.Str("container") != "":
+		return "container"
+	case c.Str("image") != "":
+		return "image"
+	default:
+		return "disk"
+	}
+}
+
+// partitionIndex is a partition name's index ("disk0s2" -> "s2"), which a renumbering of disks does not change.
+func partitionIndex(name string) string {
+	name = strings.TrimPrefix(name, "/dev/")
+	if i := strings.LastIndex(name, "s"); i > 0 {
+		return name[i:]
+	}
+	return ""
+}
 
 // ResumePoint is the layer a failed run resumes at, as its place in Layers, or why it cannot: the configuration must be
 // the same (paths compared below the LOCAL folder each run has), every layer before it complete and the layer resumable;
@@ -131,6 +161,15 @@ func ResumePoint(c *Config, prior *Prior, after bool) (int, error) {
 		return 0, fmt.Errorf("the run to resume did not fail (status %s)", status)
 	}
 	was := prior.raw.Obj("configuration")
+	if targetKind(was) != targetKind(c.raw) {
+		return 0, fmt.Errorf("the failed run's target was %s and this one's is %s: start from an empty disk",
+			targetKind(was), targetKind(c.raw))
+	}
+	if targetKind(was) == "container" &&
+		partitionIndex(was.Str("esp_partition")) != partitionIndex(c.raw.Str("esp_partition")) {
+		return 0, fmt.Errorf("the ESP partition differs from the failed run's (%s, not %s): start from an empty disk",
+			c.raw.Str("esp_partition"), was.Str("esp_partition"))
+	}
 	oldLocal, newLocal := filepath.Dir(was.Str("work")), filepath.Dir(c.Work)
 	moved := mapStrings(was, true, func(s string) string { return strings.ReplaceAll(s, oldLocal, newLocal) }).(*pyjson.Object)
 	var differ []string
@@ -182,33 +221,34 @@ func ResumePoint(c *Config, prior *Prior, after bool) (int, error) {
 // claimWorkFolder makes the run's work folder. A folder left by an earlier run — confirmed by its build.json record
 // (unit pipeline, operation golden-first-image, a finished status) — is moved aside whole, never mixed into this run,
 // so a failed assembly can simply be started again. An empty folder is taken over. Anything else at the path is
-// refused untouched: it is not hao's to move.
-func claimWorkFolder(work string, say func(string)) error {
+// refused untouched: it is not hao's to move. It returns where an earlier run's folder was moved aside to, or "":
+// a run resuming from that very folder reads the failed run's record there.
+func claimWorkFolder(work string, say func(string)) (string, error) {
 	err := os.Mkdir(work, 0o755)
 	if err == nil {
-		return nil
+		return "", nil
 	}
 	if !errors.Is(err, os.ErrExist) {
-		return err
+		return "", err
 	}
 	info, lerr := os.Lstat(work)
 	if lerr != nil {
-		return lerr
+		return "", lerr
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("the work folder %s is not a folder hao made; move it aside and start again", work)
+		return "", fmt.Errorf("the work folder %s is not a folder hao made; move it aside and start again", work)
 	}
 	entries, rerr := os.ReadDir(work)
 	if rerr != nil {
-		return rerr
+		return "", rerr
 	}
 	if len(entries) == 0 {
-		return nil // an empty folder holds nothing of another run
+		return "", nil // an empty folder holds nothing of another run
 	}
 	prior, perr := ReadPrior(work)
 	if perr != nil || prior.raw.Str("unit") != "pipeline" || prior.raw.Str("operation") != "golden-first-image" ||
 		!slices.Contains([]string{"failed", "assembled"}, prior.raw.Str("status")) {
-		return fmt.Errorf("the work folder %s holds files hao cannot confirm are an earlier run's; "+
+		return "", fmt.Errorf("the work folder %s holds files hao cannot confirm are an earlier run's; "+
 			"move it aside and start again", work)
 	}
 	stamp := strings.NewReplacer(":", "", "-", "", "T", "-", ".", "-").Replace(prior.raw.Str("date"))
@@ -223,12 +263,15 @@ func claimWorkFolder(work string, say func(string)) error {
 		aside = fmt.Sprintf("%s.previous-%s-%d", work, stamp, n)
 	}
 	if err := os.Rename(work, aside); err != nil {
-		return err
+		return "", err
 	}
 	if say != nil {
 		say(fmt.Sprintf("the earlier run's work folder was moved aside to %s", aside))
 	}
-	return os.Mkdir(work, 0o755)
+	if err := os.Mkdir(work, 0o755); err != nil {
+		return "", err
+	}
+	return aside, nil
 }
 
 // writeRecord writes WORK/build.json so that the last one written is whole whatever happens: a new file, flushed, put in

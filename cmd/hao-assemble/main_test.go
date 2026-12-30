@@ -2,8 +2,12 @@ package main
 
 import (
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lythka/hao/plan/assemble"
 )
 
 func TestParseOptionsImageUnchanged(t *testing.T) {
@@ -50,5 +54,66 @@ func TestParseOptionsContainerRefusals(t *testing.T) {
 		if _, err := parseOptions(tc.args, io.Discard); err == nil || !strings.Contains(err.Error(), tc.why) {
 			t.Errorf("%s: err %v, want %q", tc.name, err, tc.why)
 		}
+	}
+}
+
+// Automatic resume: LOCAL/work/build.json of a failed run that this configuration can continue is resumed;
+// anything else starts again, and an unreadable record is an error.
+func TestAutoPrior(t *testing.T) {
+	local := t.TempDir()
+	work := filepath.Join(local, "work")
+	configJSON := func(name, container, esp string) string {
+		return `{"work": "` + work + `", "size_bytes": 85899345920, "name": "` + name + `",
+			"python": "/staged/python", "payload": "/staged/golden-payload", "kernel": "/staged/kernel",
+			"kdk": "/staged/kdk", "fl": "/staged/fl", "esp": "/local/esp",
+			"donor_tool": "/staged/tahoe-donors/make", "donors": {"native": "/local/native"},
+			"container": "` + container + `", "confirm_container": "` + container + `",
+			"esp_partition": "` + esp + `"}`
+	}
+	config, err := assemble.ParseConfig([]byte(configJSON("macOS", "disk5", "disk0s2")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No record: a fresh start, no note.
+	if prior, note, err := autoPrior(config); prior != nil || note != "" || err != nil {
+		t.Fatalf("no record: prior %v note %q err %v", prior, note, err)
+	}
+	writeRecord := func(status, configuration string) {
+		t.Helper()
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		record := `{"status": "` + status + `", "configuration": ` + configuration + `, "steps": [
+			{"name": "layout", "complete": true},
+			{"name": "golden-system", "complete": true},
+			{"name": "group-volumes"}]}`
+		if err := os.WriteFile(filepath.Join(work, "build.json"), []byte(record), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Stopped in group-volumes, the container renumbered since: resumed there.
+	writeRecord("failed", configJSON("macOS", "disk1", "disk9s2"))
+	prior, note, err := autoPrior(config)
+	if err != nil || prior == nil || note != "group-volumes" || prior.Work != work {
+		t.Fatalf("resumable: prior %v note %q err %v", prior, note, err)
+	}
+	// A run that did not fail is not resumed.
+	writeRecord("assembled", configJSON("macOS", "disk5", "disk0s2"))
+	if prior, note, err := autoPrior(config); prior != nil || err != nil ||
+		!strings.Contains(note, "did not fail") {
+		t.Fatalf("assembled: prior %v note %q err %v", prior, note, err)
+	}
+	// Another kit's configuration is not resumed.
+	writeRecord("failed", configJSON("Other", "disk5", "disk0s2"))
+	if prior, note, err := autoPrior(config); prior != nil || err != nil ||
+		!strings.Contains(note, "configuration differs") {
+		t.Fatalf("another kit: prior %v note %q err %v", prior, note, err)
+	}
+	// An unreadable record is an error, never silently started over.
+	if err := os.WriteFile(filepath.Join(work, "build.json"), []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := autoPrior(config); err == nil {
+		t.Fatal("unreadable record accepted")
 	}
 }

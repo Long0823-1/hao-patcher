@@ -101,7 +101,73 @@ func (a *assembler) plainVolume(ctx context.Context, key, name, role string) err
 	})
 }
 
+// setBorrowed records whether KEY's mount is somebody else's, which this run uses as found and never unmounts.
+func (a *assembler) setBorrowed(key string, borrowed bool) {
+	if a.borrowed == nil {
+		a.borrowed = map[string]bool{}
+	}
+	if borrowed {
+		a.borrowed[key] = true
+	} else {
+		delete(a.borrowed, key)
+	}
+}
+
+// forgetRoot drops this program's open handle on KEY: the mount it was opened through is gone or has moved.
+func (a *assembler) forgetRoot(key string) {
+	a.rootMu.Lock()
+	if r := a.roots[key]; r != nil {
+		r.Close()
+		delete(a.roots, key)
+	}
+	a.rootMu.Unlock()
+}
+
+// mount mounts KEY where the assembler expects it. The ESP is the exception: it is the disk's existing partition,
+// which the user may keep mounted (an OpenCore ESP at /Volumes/EFI, automounted at login). Mounting it again is
+// refused "Resource busy", and unmounting the user's mount is not this run's to do: an ESP that is already mounted
+// is borrowed at the mount point it has, and only an ESP this run mounts itself is unmounted again at the end.
 func (a *assembler) mount(ctx context.Context, key string) error {
+	if key == "esp" {
+		info, err := a.cmd.plist(ctx, "diskutil", "info", "-plist", a.devices[key])
+		if err != nil {
+			return err
+		}
+		if actual := info.Str("MountPoint"); actual != "" {
+			if device := info.Str("DeviceIdentifier"); device != "" &&
+				device != strings.TrimPrefix(a.devices[key], "/dev/") {
+				return fmt.Errorf("the ESP %s is %s mounted at %s: not the partition named", a.devices[key], device, actual)
+			}
+			if slices.Contains(a.mounted, key) && !a.borrowed[key] && samePath(actual, a.mounts[key]) {
+				return nil // this run mounted it there itself; close unmounts it
+			}
+			already := a.borrowed[key] && samePath(actual, a.mounts[key])
+			if !samePath(actual, a.mounts[key]) {
+				a.forgetRoot(key)
+			}
+			a.mounts[key] = actual
+			a.setBorrowed(key, true)
+			if !slices.Contains(a.mounted, key) {
+				a.mounted = append(a.mounted, key)
+			}
+			if !already {
+				a.cmd.say(fmt.Sprintf("ESP %s is already mounted at %s: using that mount, and leaving it mounted",
+					a.devices[key], actual))
+			}
+			return nil
+		}
+		// Not mounted: this run mounts it, at its own mount point (never a borrowed one that has gone),
+		// and close unmounts it again.
+		a.setBorrowed(key, false)
+		if home := a.mountHome[key]; home != "" {
+			if !samePath(home, a.mounts[key]) {
+				a.forgetRoot(key)
+			}
+			a.mounts[key] = home
+		}
+	} else if slices.Contains(a.mounted, key) {
+		return nil // mounted by this run already (an adopted group-volumes, then the layer itself)
+	}
 	destination := a.mounts[key]
 	if err := os.MkdirAll(destination, 0o755); err != nil {
 		return err
@@ -121,7 +187,9 @@ func (a *assembler) mount(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	a.mounted = append(a.mounted, key)
+	if !slices.Contains(a.mounted, key) {
+		a.mounted = append(a.mounted, key)
+	}
 	if key != "esp" { // FAT has no Unix ownership; diskutil returns -69860
 		return a.cmd.run(ctx, "diskutil", "enableOwnership", destination)
 	}
@@ -168,14 +236,14 @@ func (a *assembler) unmount(ctx context.Context, what string) error {
 }
 
 // unmountVolume unmounts KEY's volume (WHAT: its mount point or device) and forgets the mount. This program's own handle
-// on the volume goes first: an open folder makes diskutil refuse, "dissented by" this program.
+// on the volume goes first: an open folder makes diskutil refuse, "dissented by" this program. A borrowed mount is
+// only forgotten, never unmounted: it was mounted before this run and stays mounted after it.
 func (a *assembler) unmountVolume(ctx context.Context, key, what string) error {
-	a.rootMu.Lock()
-	if r := a.roots[key]; r != nil {
-		r.Close()
-		delete(a.roots, key)
+	a.forgetRoot(key)
+	if a.borrowed[key] {
+		a.unmounted(key)
+		return nil
 	}
-	a.rootMu.Unlock()
 	if err := a.unmount(ctx, what); err != nil {
 		return err
 	}
@@ -184,13 +252,33 @@ func (a *assembler) unmountVolume(ctx context.Context, key, what string) error {
 }
 
 // refreshMount mounts KEY where the assembler expects it: updatePreboot and bless may move or unmount this image's
-// Preboot volume. The device's real mount point decides, never the folder that was used before.
+// Preboot volume. The device's real mount point decides, never the folder that was used before. The ESP follows its
+// real mount point instead of being moved: a borrowed ESP mount is followed where it is, and one that has gone is
+// mounted by this run (and then unmounted by it at the end).
 func (a *assembler) refreshMount(ctx context.Context, key string) error {
 	info, err := a.cmd.plist(ctx, "diskutil", "info", "-plist", a.devices[key])
 	if err != nil {
 		return err
 	}
 	actual := info.Str("MountPoint")
+	if key == "esp" {
+		if actual == "" {
+			a.unmounted(key) // the borrowed mount is gone; mount() mounts the ESP itself now
+			return a.mount(ctx, key)
+		}
+		if slices.Contains(a.mounted, key) && !a.borrowed[key] && samePath(actual, a.mounts[key]) {
+			return nil // this run's own mount, still where it put it
+		}
+		if !samePath(actual, a.mounts[key]) {
+			a.forgetRoot(key)
+		}
+		a.mounts[key] = actual
+		a.setBorrowed(key, true)
+		if !slices.Contains(a.mounted, key) {
+			a.mounted = append(a.mounted, key)
+		}
+		return nil
+	}
 	if actual != "" && samePath(actual, a.mounts[key]) {
 		if !slices.Contains(a.mounted, key) {
 			a.mounted = append(a.mounted, key)
@@ -211,9 +299,283 @@ var uuidVariables = []struct{ key, variable string }{{"system", "SYSU"}, {"data"
 
 // adopt is what a resumed run does instead of layout and group-volumes: the failed run's disk, its container and volumes
 // found again by their UUIDs (device numbers change across restarts), mounted as group-volumes leaves them (READONLY: the
-// System read-only, as the posts mount it), and the environment the later steps read. Nothing is erased.
+// System read-only, as the posts mount it), and the environment the later steps read. Nothing is erased. A run that
+// stopped in group-volumes itself left no uuids.env: its volumes are adopted from its record instead
+// (adoptGroupVolumes), and the layer then finds them already made.
 func (a *assembler) adopt(ctx context.Context, prior *Prior, readonly bool) error {
+	if priorResumeLayer(prior) == "group-volumes" {
+		if readonly {
+			return fmt.Errorf("a run stopped in group-volumes cannot be continued after its snapshot")
+		}
+		return a.adoptGroupVolumes(ctx, prior)
+	}
 	return a.adoptFromDir(ctx, prior.Work, readonly)
+}
+
+// priorResumeLayer is the first layer the failed run did not complete, or "" when it completed them all.
+func priorResumeLayer(prior *Prior) string {
+	done := map[string]bool{}
+	for _, row := range prior.steps() {
+		if complete(row) {
+			done[row.Str("name")] = true
+		}
+	}
+	for _, l := range Layers {
+		if !done[l.Name] {
+			return l.Name
+		}
+	}
+	return ""
+}
+
+// containerInfoRetry is containerInfo, again after a pause while a just-attached or just-adopted container settles.
+func (a *assembler) containerInfoRetry(ctx context.Context) (engine.Dict, error) {
+	pause := sleep
+	if a.build != nil && a.build.pause != nil {
+		pause = a.build.pause
+	}
+	var info engine.Dict
+	var err error
+	for try, wait := range []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, 1 * time.Second, 0} {
+		info, err = a.containerInfo(ctx)
+		if err == nil {
+			return info, nil
+		}
+		if wait == 0 || try == 3 {
+			return nil, err
+		}
+		if perr := pause(ctx, wait); perr != nil {
+			return nil, perr
+		}
+	}
+	return info, err
+}
+
+// groupVolumeKeys are the five volumes group-volumes makes, by the role diskutil lists each with.
+var groupVolumeKeys = []struct{ key, role string }{
+	{"system", "System"}, {"data", "Data"}, {"preboot", "Preboot"}, {"recovery", "Recovery"}, {"vm", "VM"},
+}
+
+// groupVolumeName is the name group-volumes gives KEY's volume in a build named NAME.
+func groupVolumeName(key, name string) string {
+	switch key {
+	case "system":
+		return name
+	case "data":
+		return name + " - Data"
+	case "preboot":
+		return "Preboot"
+	case "recovery":
+		return "Recovery"
+	case "vm":
+		return "VM"
+	}
+	return ""
+}
+
+// classifyGroupVolumes is the container's volumes by key, when they are exactly the five group-volumes makes:
+// one each of System/Data/Preboot/Recovery/VM, with the names this build gives them and a UUID each. Anything
+// else — a placeholder, a partial set, another system's volumes — is refused, never adopted or written over.
+func classifyGroupVolumes(listing engine.Dict, name string) (map[string]engine.Dict, error) {
+	volumes := listing.List("Volumes")
+	if len(volumes) != len(groupVolumeKeys) {
+		return nil, fmt.Errorf("the container holds %d volumes, not the %d group-volumes makes: "+
+			"not the failed run's container, refusing", len(volumes), len(groupVolumeKeys))
+	}
+	found := map[string]engine.Dict{}
+	for _, v := range volumes {
+		row := engine.AsDict(v)
+		roles := row.List("Roles")
+		if len(roles) != 1 {
+			return nil, fmt.Errorf("volume %s has roles %v, not one of System/Data/Preboot/Recovery/VM: refusing",
+				row.Str("DeviceIdentifier"), roles)
+		}
+		key := ""
+		for _, kv := range groupVolumeKeys {
+			if roles[0] == kv.role {
+				key = kv.key
+			}
+		}
+		if key == "" || found[key] != nil {
+			return nil, fmt.Errorf("volume %s has role %v, duplicated or unknown: refusing",
+				row.Str("DeviceIdentifier"), roles[0])
+		}
+		if row.Str("DeviceIdentifier") == "" || uuidOf(row) == "" {
+			return nil, fmt.Errorf("the %s volume has no device or no UUID: refusing", key)
+		}
+		if want := groupVolumeName(key, name); row.Str("Name") != want {
+			return nil, fmt.Errorf("the %s volume is named %q, not %q: not this build's volume, refusing",
+				key, row.Str("Name"), want)
+		}
+		found[key] = row
+	}
+	return found, nil
+}
+
+// verifyGroupVolumes checks the container LISTING holds exactly group-volumes' five volumes, in one group:
+// Data's UUID is GROUP (the recorded group_uuid; empty: Data's UUID itself), and System and Data are both in
+// that group, as diskutil info reports each volume. It returns the volumes by key.
+func (a *assembler) verifyGroupVolumes(ctx context.Context, listing engine.Dict, group string) (map[string]engine.Dict, error) {
+	found, err := classifyGroupVolumes(listing, a.config.Name)
+	if err != nil {
+		return nil, err
+	}
+	if group == "" {
+		group = uuidOf(found["data"])
+	}
+	if !strings.EqualFold(uuidOf(found["data"]), group) {
+		return nil, fmt.Errorf("the Data volume's UUID is %s, not the recorded group %s: "+
+			"not the failed run's container, refusing", uuidOf(found["data"]), group)
+	}
+	container := listing.Str("ContainerReference")
+	for _, kv := range groupVolumeKeys {
+		row := found[kv.key]
+		info, err := a.cmd.plist(ctx, "diskutil", "info", "-plist", row.Str("DeviceIdentifier"))
+		if err != nil {
+			return nil, err
+		}
+		if info.Str("DeviceIdentifier") != row.Str("DeviceIdentifier") ||
+			!strings.EqualFold(info.Str("VolumeUUID"), uuidOf(row)) ||
+			info.Str("VolumeName") != row.Str("Name") ||
+			(container != "" && info.Str("APFSContainerReference") != container) {
+			return nil, fmt.Errorf("the %s volume %s is not as the container lists it: refusing",
+				kv.key, row.Str("DeviceIdentifier"))
+		}
+		if kv.key == "system" || kv.key == "data" {
+			if got := info.Str("APFSVolumeGroupID"); !strings.EqualFold(got, group) {
+				return nil, fmt.Errorf("the %s volume is in group %q, not %q: not the failed run's volumes, refusing",
+					kv.key, got, group)
+			}
+		}
+	}
+	return found, nil
+}
+
+// recordedVolumesMatch checks the failed run's recorded volumes against the ones found: every key recorded, and
+// each at the same partition index it was made at (disk numbers may have changed between starts, indexes do not).
+func recordedVolumesMatch(prior *Prior, found map[string]engine.Dict, esp string) error {
+	recorded := prior.raw.Obj("volumes")
+	if recorded == nil {
+		return fmt.Errorf("the failed run recorded no volumes: refusing to adopt the container")
+	}
+	for _, kv := range groupVolumeKeys {
+		was, now := recorded.Str(kv.key), found[kv.key].Str("DeviceIdentifier")
+		if was == "" || partitionIndex(was) != partitionIndex(now) {
+			return fmt.Errorf("the %s volume was recorded as %q and is %q now: not the failed run's container, refusing",
+				kv.key, was, now)
+		}
+	}
+	if was := recorded.Str("esp"); was == "" || partitionIndex(was) != partitionIndex(esp) {
+		return fmt.Errorf("the ESP was recorded as %q and is %q now: refusing", was, esp)
+	}
+	return nil
+}
+
+// adoptGroupVolumes continues a run that stopped in group-volumes, after the five volumes were made (the ESP mount
+// is where it stopped, the ESP being already mounted by the user): the record and the container must agree exactly
+// — layout and golden-system complete, nothing later, the recorded target, volumes and group_uuid against the
+// container's five volumes, their names, Data's UUID and the System/Data group — and only then are the volumes
+// adopted and mounted as group-volumes leaves them, uuids.env rebuilt from the volumes themselves, and the
+// System copy (the expensive part) kept. A container that does not agree is refused untouched.
+func (a *assembler) adoptGroupVolumes(ctx context.Context, prior *Prior) error {
+	done := map[string]bool{}
+	for _, row := range prior.steps() {
+		if complete(row) {
+			done[row.Str("name")] = true
+		}
+	}
+	if !done["layout"] || !done["golden-system"] || done["group-volumes"] {
+		return fmt.Errorf("the failed run did not stop in group-volumes with layout and golden-system complete: refusing")
+	}
+	for _, l := range Layers[groupLayer+1:] {
+		if done[l.Name] {
+			return fmt.Errorf("the failed run completed %s after group-volumes: refusing to adopt its container", l.Name)
+		}
+	}
+	group := prior.raw.Str("group_uuid")
+	if group == "" {
+		return fmt.Errorf("the failed run recorded no volume group: refusing to adopt the container")
+	}
+	if target := prior.raw.Obj("target"); target != nil && target.Str("kind") != a.target.Kind() {
+		return fmt.Errorf("the failed run's target was a %s, not a %s: refusing", target.Str("kind"), a.target.Kind())
+	}
+	setID, err := os.ReadFile(filepath.Join(prior.Work, "set-id.json"))
+	if err != nil {
+		return fmt.Errorf("the failed run left no record of the System's set-ID files: %w", err)
+	}
+	if err := a.target.adopt(ctx, a.cmd); err != nil {
+		return err
+	}
+	info, err := a.containerInfoRetry(ctx)
+	if err != nil {
+		return err
+	}
+	found, err := a.verifyGroupVolumes(ctx, info, group)
+	if err != nil {
+		return err
+	}
+	if err := recordedVolumesMatch(prior, found, espDevice(a.target)); err != nil {
+		return err
+	}
+	if a.devices == nil {
+		a.devices = map[string]string{}
+	}
+	if a.uuids == nil {
+		a.uuids = map[string]string{}
+	}
+	if a.environment == nil {
+		a.environment = map[string]string{}
+	}
+	clear(a.devices)
+	a.deviceOrder = nil
+	clear(a.uuids)
+	a.container = info.Str("ContainerReference")
+	for _, kv := range groupVolumeKeys {
+		a.setDevice(kv.key, found[kv.key].Str("DeviceIdentifier"))
+		a.uuids[kv.key] = uuidOf(found[kv.key])
+	}
+	a.setDevice("esp", espDevice(a.target))
+	a.group = group
+	for _, key := range volumeKeys {
+		if err := a.mount(ctx, key); err != nil {
+			return err
+		}
+	}
+	if err := a.recordUUIDs(ctx); err != nil {
+		return err
+	}
+	if !samePath(prior.Work, a.work) {
+		if err := os.WriteFile(filepath.Join(a.work, "set-id.json"), setID, 0o644); err != nil {
+			return err
+		}
+	}
+	a.cmd.say("group-volumes resumed: the failed run's five volumes adopted as recorded; the System copy is kept")
+	return nil
+}
+
+// recordUUIDs writes WORK/uuids.env from the volumes as diskutil reports them now, checked against the UUIDs they
+// were made (or adopted) with, and puts them in the environment the recipes read.
+func (a *assembler) recordUUIDs(ctx context.Context) error {
+	if a.environment == nil {
+		a.environment = map[string]string{}
+	}
+	text := ""
+	for _, v := range uuidVariables {
+		info, err := a.cmd.plist(ctx, "diskutil", "info", "-plist", a.devices[v.key])
+		if err != nil {
+			return err
+		}
+		uuid := info.Str("VolumeUUID")
+		if uuid == "" || (a.uuids[v.key] != "" && !strings.EqualFold(uuid, a.uuids[v.key])) {
+			return fmt.Errorf("the %s volume's UUID is %q now and was %q when it was made", v.key, uuid, a.uuids[v.key])
+		}
+		a.uuids[v.key] = uuid
+		a.environment[v.variable] = uuid
+		text += v.variable + "=" + shellQuote(uuid) + "\n"
+	}
+	a.environment["GRP"] = a.group
+	text += "GRP=" + shellQuote(a.group) + "\nNAME=" + shellQuote(a.config.Name) + "\n"
+	return os.WriteFile(filepath.Join(a.work, "uuids.env"), []byte(text), 0o644)
 }
 
 // adoptFromDir attaches a.target, verifies its APFS volume UUIDs against DIR/{uuids.env,set-id.json}, mounts every
@@ -236,18 +598,9 @@ func (a *assembler) adoptFromDir(ctx context.Context, dir string, readonly bool)
 	if err := a.target.adopt(ctx, a.cmd); err != nil {
 		return err
 	}
-	var info engine.Dict
-	for try, wait := range []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, 1 * time.Second, 0} {
-		info, err = a.containerInfo(ctx)
-		if err == nil {
-			break
-		}
-		if wait == 0 || try == 3 {
-			return err
-		}
-		if perr := a.build.pause(ctx, wait); perr != nil {
-			return perr
-		}
+	info, err := a.containerInfoRetry(ctx)
+	if err != nil {
+		return err
 	}
 	clear(a.devices)
 	a.deviceOrder = nil

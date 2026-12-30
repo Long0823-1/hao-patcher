@@ -5,9 +5,12 @@
 //	hao-assemble -volgroup PROGRAM -container diskN -confirm-container diskN -esp diskNsM KIT LOCAL
 //
 // KIT is the staged folder with its file list, checked before staging and building.
-// LOCAL is new or empty. Without -container, nothing but the new image file is written to as a disk. With it, the
-// named container (which must hold no system of its own) is assembled into and the disk's existing ESP is kept:
-// nothing is erased and no partition table is rewritten.
+// LOCAL is new or empty, or a previous run's LOCAL: when LOCAL/work/build.json records a failed run that can be
+// continued (the same configuration, stopped at a resumable layer — group-volumes included, its volumes verified
+// against the record before anything is written), the run resumes where that one stopped instead of starting
+// again. Without -container, nothing but the new image file is written to as a disk. With it, the named container
+// (which must hold no system of its own, unless it is the failed run's own) is assembled into and the disk's
+// existing ESP is kept, mounted as found when it already is: nothing is erased and no partition table is rewritten.
 package main
 
 import (
@@ -149,7 +152,16 @@ func run() int {
 	if err != nil {
 		return fail(err)
 	}
-	b := &assemble.Build{Config: config, Runner: assemble.System{}, Environ: made.Environ, VolGroup: program, CheckKit: check}
+	prior, resumeNote, err := autoPrior(config)
+	if err != nil {
+		return fail(err)
+	}
+	if prior != nil {
+		fmt.Printf("resuming the failed run in %s at %s\n", prior.Work, resumeNote)
+	} else if resumeNote != "" {
+		fmt.Printf("not resuming the earlier run (%s); starting again\n", resumeNote)
+	}
+	b := &assemble.Build{Config: config, Runner: assemble.System{}, Environ: made.Environ, VolGroup: program, CheckKit: check, Prior: prior}
 	if plan, err = b.Plan(); err != nil {
 		return fail(err)
 	}
@@ -157,6 +169,28 @@ func run() int {
 		return fail(err)
 	}
 	return 0
+}
+
+// autoPrior is the failed run to resume, from LOCAL/work/build.json (the configuration's work folder), when there
+// is one and ResumePoint lets this configuration continue it: the same kit configuration, stopped at a resumable
+// layer. The note is the layer it resumes at, or why an earlier run is not resumed (it then starts again, and the
+// assembler's own refusals still guard the target). No record at all is a fresh start, with no note. A record
+// that cannot be read is an error: starting again over it would move aside what nobody could confirm.
+func autoPrior(config *assemble.Config) (*assemble.Prior, string, error) {
+	if _, err := os.Stat(filepath.Join(config.Work, "build.json")); errors.Is(err, os.ErrNotExist) {
+		return nil, "", nil
+	} else if err != nil {
+		return nil, "", err
+	}
+	prior, err := assemble.ReadPrior(config.Work)
+	if err != nil {
+		return nil, "", err
+	}
+	at, err := assemble.ResumePoint(config, prior, false)
+	if err != nil {
+		return nil, err.Error(), nil
+	}
+	return prior, assemble.Layers[at].Name, nil
 }
 
 // follow prints the job's steps and its log until it ends.

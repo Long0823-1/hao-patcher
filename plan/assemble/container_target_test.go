@@ -18,6 +18,7 @@ type containerFake struct {
 	runningContainer string
 	volumes          []any // disk5's volumes
 	espContent       string
+	espFS            string
 	containerSize    int64
 	dfDevice         string
 	calls            []string
@@ -28,6 +29,7 @@ func newContainerFake() *containerFake {
 		runningContainer: "disk1",
 		volumes:          []any{map[string]any{"DeviceIdentifier": "disk5s1", "Roles": []any{}}},
 		espContent:       "EFI",
+		espFS:            "msdos",
 		containerSize:    80 << 30,
 		dfDevice:         "/dev/disk1s5",
 	}
@@ -61,7 +63,7 @@ func (f *containerFake) Run(_ context.Context, c Call) ([]byte, error) {
 			"APFSContainerReference": f.runningContainer}), nil
 	case j == "diskutil info -plist disk0s1":
 		return plistBytes(map[string]any{"DeviceIdentifier": "disk0s1", "Content": f.espContent,
-			"FilesystemType": "msdos"}), nil
+			"FilesystemType": f.espFS}), nil
 	case j == "diskutil info -plist disk5":
 		return plistBytes(map[string]any{"DeviceIdentifier": "disk5", "TotalSize": f.containerSize}), nil
 	case len(c.Argv) > 1 && c.Argv[0] == "df":
@@ -148,7 +150,7 @@ func TestEveryRefusalOfTheContainerTarget(t *testing.T) {
 		{name: "work inside the target", why: "work folder",
 			fake: func(f *containerFake) { f.dfDevice = "/dev/disk5s1" }},
 		{name: "ESP is no EFI partition", why: "not an EFI/FAT partition",
-			fake: func(f *containerFake) { f.espContent = "Apple_APFS" }},
+			fake: func(f *containerFake) { f.espContent = "Apple_APFS"; f.espFS = "apfs" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
