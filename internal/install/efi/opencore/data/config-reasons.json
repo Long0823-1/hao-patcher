@@ -1,4 +1,5 @@
 {
+ "kernel-patch:hao: silence Data/Stack execution printf (NX flood)": "GoldenGate-Patcher boot profile (2026-12-30): the Darwin 27 kernel prints Data/Stack execution not permitted on every NX fault, which hao triggers by design per exec; on a verbose real framebuffer console the flood slowed boot by orders of magnitude and Setup Assistant never appeared. The patch zeroes the first byte of that one format string (unique in the BootKC), Darwin 27 only; the fault handling itself is unchanged",
  "acpi:SSDT-PCI.aml": "OCLP (firmware.py, Sandy and Ivy Bridge Macs): corrects the PCI root bridge resources the firmware reports, so devices behind it get their memory (DSDT error 12 fix)",
  "booter-quirk:AvoidRuntimeDefrag": "generic image only (opencore-generic, pack generic; from the tested QEMU reference): keeps the firmware's runtime services intact while boot.efi lays out memory (non-Apple firmware relies on them after ExitBootServices)",
  "booter-quirk:EnableSafeModeSlide": "generic image only (opencore-generic, pack generic; from the tested QEMU reference): lets boot.efi use the same KASLR slide choice in safe mode as in a normal boot on a non-Apple memory map",

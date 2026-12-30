@@ -52,8 +52,20 @@ func genericTo(espIn, stageOut, refRoot *os.Root, oclpTar string) (string, error
 		return "", errors.New("opencore-generic: reference config is not a dictionary")
 	}
 
+	// A caller-prepared configuration that already carries a
+	// non-generic identity (a container target beside the running
+	// system: EFI/OC-GoldenGate derived from Tahoe's working
+	// OpenCore, SMBIOS and quirks proven on this machine) keeps
+	// it. Overwriting it with the generic VM identity and quirks
+	// left Golden Gate with iMac20,1 on a MacBookPro15,2 machine
+	// and Setup Assistant never created its session (measured
+	// 2026-12-30). Only the kexts and -crypt_force_avx are added.
+	inherited := inheritedIdentity(cfg)
 	var changedParts []string
 	for _, sec := range []string{"Booter", "Kernel", "UEFI"} {
+		if inherited {
+			break
+		}
 		haveSec, err := child(cfg, sec)
 		if err != nil {
 			return "", err
@@ -105,9 +117,13 @@ func genericTo(espIn, stageOut, refRoot *os.Root, oclpTar string) (string, error
 	if err := appendForceAVX(cfg); err != nil {
 		return "", err
 	}
-	fresh, err := applyGenericPlatform(cfg)
-	if err != nil {
-		return "", err
+	fresh := false
+	if !inherited {
+		var err error
+		fresh, err = applyGenericPlatform(cfg)
+		if err != nil {
+			return "", err
+		}
 	}
 	out, err := plist.WritePlist(cfg, false)
 	if err != nil {
@@ -123,12 +139,19 @@ func genericTo(espIn, stageOut, refRoot *os.Root, oclpTar string) (string, error
 	if fresh {
 		idState = "new identity"
 	}
+	if inherited {
+		idState = "inherited identity kept"
+	}
 	qText := "none needed"
 	if len(changedParts) > 0 {
 		qText = strings.Join(changedParts, "; ")
 	}
+	product := genericProduct
+	if inherited {
+		product = "inherited"
+	}
 	return fmt.Sprintf("opencore-generic: SMBIOS %s (%s), VirtualSMC and CryptexFixup after Lilu, %s, quirks set: %s",
-		genericProduct, idState, forceAVXArg, qText), nil
+		product, idState, forceAVXArg, qText), nil
 }
 
 func quirkOn(v any) bool {
@@ -442,4 +465,25 @@ func writeRootFile(root *os.Root, name string, data []byte) error {
 	}
 	_, err = f.Write(data)
 	return errors.Join(err, f.Close())
+}
+
+// inheritedIdentity reports whether CFG already carries a complete
+// non-generic SMBIOS identity prepared by the caller. The generic
+// image's own base config has none (or this post's iMac20,1), so a
+// VM/disk assembly is unchanged; a container target's
+// Tahoe-derived config is recognised and left alone.
+func inheritedIdentity(cfg *plist.PlistDict) bool {
+	info, err := child(cfg, "PlatformInfo")
+	if err != nil {
+		return false
+	}
+	gen, err := child(info, "Generic")
+	if err != nil {
+		return false
+	}
+	prod, _ := gen.Get("SystemProductName")
+	ser, _ := gen.Get("SystemSerialNumber")
+	prodStr, _ := prod.(string)
+	serStr, _ := ser.(string)
+	return prodStr != "" && prodStr != genericProduct && serStr != ""
 }

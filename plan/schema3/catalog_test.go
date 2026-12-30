@@ -133,7 +133,7 @@ func TestEFIOpenCoreBaseAndDeclarativeConfigDelta(t *testing.T) {
 		t.Fatalf("read config.plist: %v", err)
 	}
 	cfg := string(cfgBytes)
-	for _, want := range []string{"HaoExec.kext", "auxKCAtBoot=false", "amfi_force_policy=8", "csr-active-config"} {
+	for _, want := range []string{"HaoExec.kext", "auxKCAtBoot=false", "amfi_get_out_of_my_way=1", "csr-active-config"} {
 		if !strings.Contains(cfg, want) {
 			t.Fatalf("expected %q in patched EFI/OC/config.plist:\n%s", want, cfg)
 		}

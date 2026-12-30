@@ -6,8 +6,9 @@
 	<string>local.hao.skip-hello</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/touch</string>
-		<string>/private/tmp/.skipHello</string>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>[ -f /private/var/db/.AppleSetupDone ] &amp;&amp; /usr/bin/touch /private/tmp/.skipHello || true</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

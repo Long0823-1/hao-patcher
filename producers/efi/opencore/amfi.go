@@ -213,11 +213,12 @@ func amfiDyldSum(kc []byte, sum string, config []byte) ([]byte, *AMFIPolicy, err
 }
 
 // The boot arguments apply.sh's configuration script takes out and puts in. amfi_get_out_of_my_way=1: hao gives each
-// arm64-only program an ad hoc signed x86_64 slice with the program's own entitlements. amfi_force_policy=8: AMFI's dyld
-// policy counts an entitled program as restricted again, as with SIP on; hardened programs are AMFIDyld's patch.
+// arm64-only program an ad hoc signed x86_64 slice with the program's own entitlements. amfi_force_policy is taken out
+// in every form: =8 made Chrome's renderer die instantly on real hardware (measured 2026-12-30; the VM image had
+// already dropped it), and the dyld-environment hardening it bought is AMFIDyld's Kernel.Patch instead.
 var (
 	bootArgsOut = []string{"debug=0x100", "-v", "startup_debug=1", "hao_crash=1", "-nokcmismatchpanic", "-pmap_pcid_disable", "ic_csr_internal=1"}
-	bootArgsIn  = []string{"-lilubetaall", "amfi_get_out_of_my_way=1", "amfi_force_policy=8", "auxKCAtBoot=false"}
+	bootArgsIn  = []string{"-lilubetaall", "amfi_get_out_of_my_way=1", "auxKCAtBoot=false"}
 )
 
 // pySpace is what Python's str.split() splits at.
@@ -240,7 +241,9 @@ func BootArgs(config map[string]any) error {
 			return errors.New("the configuration's boot-args is not text")
 		}
 	}
-	args := slices.DeleteFunc(strings.FieldsFunc(old, pySpace), func(a string) bool { return slices.Contains(bootArgsOut, a) })
+	args := slices.DeleteFunc(strings.FieldsFunc(old, pySpace), func(a string) bool {
+		return slices.Contains(bootArgsOut, a) || strings.HasPrefix(a, "amfi_force_policy=")
+	})
 	for _, a := range bootArgsIn {
 		if !slices.Contains(args, a) {
 			args = append(args, a)

@@ -98,6 +98,19 @@ static bool table_valid() {
     return true;
 }
 template<typename T> static T at(uintptr_t a) { return reinterpret_cast<T>(a+slide); }
+// Hot-path logging (per exec / per fault) is off unless ic_debug=1:
+// with -v on a real framebuffer console these printfs flooded the
+// console and slowed boot by orders of magnitude (2026-12-30).
+static bool ic_debug() {
+    static int state=-1;
+    if(state<0) {
+        if(!slide) return false;
+        int on=0;
+        at<int (*)(const char *,void *,int)>(addr_PE_parse_boot_argn)("ic_debug",&on,sizeof(on));
+        state=on?1:0;
+    }
+    return state==1;
+}
 static void fail(const char *operation, int error) {
     panic("IntelCommpage: %s failed (%d)", operation, error);
 }
@@ -159,7 +172,7 @@ static int enter(Map map, void *task, int is64) {
     int kr=map_entry(map,&data_addr,4096,0,map_fixed_beyond_max,handles[index],0,0,1,1,0,nullptr,0);
     if (kr) { printf("IntelCommpage: data mapping failed %d\n",kr); return kr; }
     kr=map_entry(map,&text_addr,4096,0,map_fixed_beyond_max|map_jit_flag,handles[index+2],0,0,5,5,0,nullptr,0);
-    printf("IntelCommpage: process commpage mapping %s (%d)\n",is64 ? "x86_64":"i386",kr);
+    if(ic_debug()) printf("IntelCommpage: process commpage mapping %s (%d)\n",is64 ? "x86_64":"i386",kr);
     return kr;
 }
 extern "C" void IntelCommpage_enter_for_exec(Map map, void *task, int is64) {
@@ -311,7 +324,7 @@ static int policy_syscall_adapted(void *proc, int call, uint64_t arg) {
     if (call!=SANDBOX_VERIFY_STORAGE_CLASS) return sandbox_policy_syscall(proc,call,arg);
     int error=verify_storage_class(arg);
     if (first(error ? 0x20000000U : 0x40000000U))
-        printf("IntelCommpage: Sandbox call 0x108 (verify storage class) answered %d\n",error);
+        if(ic_debug()) printf("IntelCommpage: Sandbox call 0x108 (verify storage class) answered %d\n",error);
     return error;
 }
 static void install_policy_syscall_adapter(uintptr_t header, const unsigned char *ops) {
@@ -444,7 +457,7 @@ extern "C" void IntelCommpage_user_trap(unsigned char *ss) {
         if(sse_fixup(host,ss)) {
             OSIncrementAtomic64(&sse_fixups);
             if(!(OSBitOrAtomic(1,&sse_logged)&1))
-                printf("IntelCommpage: synchronous misaligned SSE repair (rip 0x%llx)\n",static_cast<unsigned long long>(rip));
+                if(ic_debug()) printf("IntelCommpage: synchronous misaligned SSE repair (rip 0x%llx)\n",static_cast<unsigned long long>(rip));
             return;
         }
         interrupts(was);

@@ -329,12 +329,12 @@ func bootArgsOf(t *testing.T, old any) (string, error) {
 }
 
 func TestBootArgs(t *testing.T) {
-	const release = "-lilubetaall amfi_get_out_of_my_way=1 amfi_force_policy=8 auxKCAtBoot=false"
+	const release = "-lilubetaall amfi_get_out_of_my_way=1 auxKCAtBoot=false"
 	b, err := os.ReadFile("../../../patches/efi/hao-opencore.patch.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const declared = "keepsyms=1 -lilubetaall ipc_control_port_options=0 amfi_get_out_of_my_way=1 amfi_force_policy=8 auxKCAtBoot=false"
+	const declared = "keepsyms=1 -lilubetaall ipc_control_port_options=0 amfi_get_out_of_my_way=1 auxKCAtBoot=false"
 	if !bytes.Contains(b, []byte(`"value": "`+declared+`"`)) {
 		t.Fatal("patches/efi/hao-opencore.patch.json declares other boot arguments")
 	}
@@ -347,8 +347,8 @@ func TestBootArgs(t *testing.T) {
 		{"keepsyms=1 hao_crash=1", "keepsyms=1 " + release},
 		{"keepsyms=1 -nokcmismatchpanic -pmap_pcid_disable ic_csr_internal=1", "keepsyms=1 " + release},
 		{"keepsyms=1 " + release, "keepsyms=1 " + release},
-		{"amfi_force_policy=8  \t keepsyms=1\n", "amfi_force_policy=8 keepsyms=1 -lilubetaall amfi_get_out_of_my_way=1 auxKCAtBoot=false"},
-		{"hao_nx_stats=1 amfi_force_policy=2", "hao_nx_stats=1 amfi_force_policy=2 " + release},
+		{"amfi_force_policy=8  \t keepsyms=1\n", "keepsyms=1 " + release},
+		{"hao_nx_stats=1 amfi_force_policy=2", "hao_nx_stats=1 " + release},
 		{"a\x1cb\u00a0c\u2003d", "a b c d " + release},
 		{"", release},
 		{nil, release},

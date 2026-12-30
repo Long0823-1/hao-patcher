@@ -241,3 +241,99 @@ func TestMergeBack(t *testing.T) {
 		t.Fatalf("expected refusal, got %v", err)
 	}
 }
+
+// A container target's caller-prepared config (Tahoe-derived:
+// non-generic SMBIOS with a serial, Tahoe quirks) keeps its
+// identity and quirks; only VirtualSMC/CryptexFixup/-crypt_force_avx
+// are added. Overwriting it with iMac20,1 left Setup Assistant
+// without a session on real hardware (2026-12-30).
+func TestGenericKeepsInheritedIdentity(t *testing.T) {
+	dir := t.TempDir()
+	espDir := filepath.Join(dir, "esp")
+	refDir := filepath.Join(dir, "ref")
+	for _, p := range []string{
+		filepath.Join(espDir, "EFI/OC/Kexts/Lilu.kext/Contents"),
+		filepath.Join(refDir, "EFI/OC/Kexts/VirtualSMC.kext/Contents/MacOS"),
+	} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(refDir, "EFI/OC/Kexts/VirtualSMC.kext/Contents/MacOS/VirtualSMC"), []byte("smc-bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{
+		"Booter": map[string]any{"Quirks": map[string]any{"AvoidRuntimeDefrag": false}},
+		"Kernel": map[string]any{
+			"Quirks": map[string]any{"ProvideCurrentCpuInfo": false, "AppleXcpmCfgLock": true},
+			"Add":    []any{map[string]any{"BundlePath": "Lilu.kext", "Enabled": true}},
+		},
+		"UEFI": map[string]any{"Quirks": map[string]any{"ReleaseUsbOwnership": true}},
+		"PlatformInfo": map[string]any{"Automatic": true, "Generic": map[string]any{
+			"SystemProductName": "MacBookPro15,2", "SystemSerialNumber": "CALLER-SERIAL"}},
+		"NVRAM": map[string]any{"Add": map[string]any{apple: map[string]any{"boot-args": "-btleadv"}}},
+	}
+	ref := map[string]any{
+		"Booter": map[string]any{"Quirks": map[string]any{"AvoidRuntimeDefrag": true}},
+		"Kernel": map[string]any{
+			"Quirks": map[string]any{"ProvideCurrentCpuInfo": true},
+			"Add":    []any{map[string]any{"BundlePath": smcKext, "Enabled": false, "ExecutablePath": "Contents/MacOS/VirtualSMC"}},
+		},
+		"UEFI": map[string]any{"Quirks": map[string]any{"ReleaseUsbOwnership": false}},
+	}
+	for dst, val := range map[string]any{
+		filepath.Join(espDir, Config): cfg,
+		filepath.Join(refDir, Config): ref,
+	} {
+		b, err := plist.WritePlist(val, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tarPath := filepath.Join(dir, "oclp.tar")
+	makeOCLPTar(t, tarPath)
+	esp, err := os.OpenRoot(espDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer esp.Close()
+	refRoot, err := os.OpenRoot(refDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refRoot.Close()
+	line, err := genericTo(esp, esp, refRoot, tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(line, "inherited identity kept") {
+		t.Fatalf("unexpected summary: %s", line)
+	}
+	raw, err := esp.ReadFile(Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _, err := plist.ReadPlist(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := v.(*plist.PlistDict)
+	if prod, _ := getDotted(got, "PlatformInfo.Generic.SystemProductName").(string); prod != "MacBookPro15,2" {
+		t.Errorf("product overwritten: %q", prod)
+	}
+	if ser, _ := getDotted(got, "PlatformInfo.Generic.SystemSerialNumber").(string); ser != "CALLER-SERIAL" {
+		t.Errorf("serial overwritten")
+	}
+	if q, _ := getDotted(got, "Kernel.Quirks.ProvideCurrentCpuInfo").(bool); q {
+		t.Errorf("generic quirk forced over inherited config")
+	}
+	if q, _ := getDotted(got, "Booter.Quirks.AvoidRuntimeDefrag").(bool); q {
+		t.Errorf("generic booter quirk forced over inherited config")
+	}
+	if args, _ := getDotted(got, "NVRAM.Add."+apple+".boot-args").(string); args != "-btleadv -crypt_force_avx" {
+		t.Errorf("boot-args = %q", args)
+	}
+}

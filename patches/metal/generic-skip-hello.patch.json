@@ -37,7 +37,7 @@
       "origin": {
         "kind": "hao",
         "source": "patches/metal/files/generic-skip-hello/local.hao.skip-hello.plist",
-        "note": "launchd daemon (root 644, Data volume): touches /private/tmp/.skipHello at every boot, so Language Chooser shows its language list without the Metal hello"
+        "note": "launchd daemon (root 644, Data volume): touches /private/tmp/.skipHello at every boot AFTER Setup Assistant has completed (.AppleSetupDone), so Language Chooser shows its language list without the Metal hello; before any user exists it does nothing, because .skipHello can stop Setup Assistant progressing to its session (measured 2026-12-30: loginwindow up, user/248 never created)"
       },
       "mode": "0644",
       "owner": "root:wheel"
