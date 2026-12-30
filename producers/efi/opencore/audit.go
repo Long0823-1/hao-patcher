@@ -2,6 +2,7 @@ package opencore
 
 import (
 	"context"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,25 @@ func pyValue(v any) string {
 		return fmt.Sprint(v)
 	}
 }
+
+// elements is every OpenCore choice the audit holds to a recorded reason, one key per choice:
+// enabled Kernel.Add kexts (kext:), Kernel.Patch entries (kernel-patch:, by comment), Kernel.Block
+// entries (kernel-block:), ACPI.Add tables (acpi:), DeviceProperties.Add paths (device:, the path
+// only: the properties on a path the running system already drives are its own, and hao's posts set
+// none), Kernel.Emulate (kernel-emulate: DummyPowerManagement on, a non-empty Cpuid1Data/Cpuid1Mask
+// with its value), Kernel/Booter/UEFI quirks on (kernel-quirk:/booter-quirk:/uefi-quirk:, an integer
+// quirk with its value), Misc.Security settings (security:, with the value, the picker password
+// excepted), NVRAM Add variables (nvram-add:, csr-active-config/revblock/revpatch with the value;
+// boot-args by presence only, each argument hao adds carrying its reason in the recipe that adds
+// it) and Delete variables (nvram-delete:), and NVRAM WriteFlash (nvram:WriteFlash=, absent
+// included). Sections a container target clones from the running system and no post rewrites
+// (ACPI Patch/Delete, Kernel.Force, UEFI Drivers, Misc Entries/Tools, PlatformInfo) are not
+// choices hao makes and carry no key. A key the person's own configuration already has
+// (config-yours.plist, or the running system's configuration on a shared ESP) is inherited and
+// needs no reason, in every category alike; a key hao or the caller added needs a recorded reason
+// (config-reasons.json, the target's opencore_reasons, or the copy embedded below), and an enabled
+// kext hao added needs a provenance pin besides. A value-sensitive key (security, csr, an integer
+// quirk, Cpuid) is inherited only at the same value: changing it is a new choice.
 func elements(d dict) (map[string]bool, error) {
 	set := map[string]bool{}
 	for _, op := range []struct{ section, table, field, prefix string }{{"Kernel", "Add", "BundlePath", "kext:"}, {"Kernel", "Patch", "Comment", "kernel-patch:"}, {"Kernel", "Block", "Identifier", "kernel-block:"}, {"ACPI", "Add", "Path", "acpi:"}} {
@@ -61,6 +81,19 @@ func elements(d dict) (map[string]bool, error) {
 	}
 	for name := range section(d, "DeviceProperties", "Add") {
 		set["device:"+name] = true
+	}
+	// Kernel.Emulate is where OpenCore reads DummyPowerManagement; under Kernel.Quirks the same
+	// name is an inert entry the caller preparing OC-GoldenGate records, and the quirk loop below
+	// keys it as kernel-quirk:DummyPowerManagement. Both spellings need a recorded reason, so
+	// correcting the placement does not walk past the audit.
+	emulate := section(d, "Kernel", "Emulate")
+	if emulate["DummyPowerManagement"] == true {
+		set["kernel-emulate:DummyPowerManagement"] = true
+	}
+	for _, k := range []string{"Cpuid1Data", "Cpuid1Mask"} {
+		if v, ok := emulate[k].([]byte); ok && len(v) > 0 {
+			set["kernel-emulate:"+k+"="+hex.EncodeToString(v)] = true
+		}
 	}
 	for _, s := range []string{"Kernel", "Booter", "UEFI"} {
 		for k, v := range section(d, s, "Quirks") {
@@ -131,6 +164,22 @@ type overrides struct {
 	Generic bool                  `json:"opencore_generic"`
 }
 
+// The recorded reasons and kext provenance hao itself ships, embedded so a kit staged before a
+// reason was recorded does not stop an assembly one unexplained choice at a time (2026-12-30:
+// DummyPowerManagement, recorded after the kit was built, stopped the container assembly in
+// post hao-opencore although hao-assemble was current; the audit read the kit's older
+// src/config-reasons.json). The canonical files are internal/install/efi/opencore/data/, staged
+// into the kit as src/config-reasons.json and src/kext-provenance.json; the copies under data/
+// here must stay byte-identical to them (TestEmbeddedReasonsMatchCanonical). The recipe's files
+// are still read and win over the embedded copy, and the target's overrides win over both, so a
+// kit carrying a newer kext keeps its own pin.
+//
+//go:embed data/config-reasons.json
+var embeddedReasons []byte
+
+//go:embed data/kext-provenance.json
+var embeddedProvenance []byte
+
 // Audit checks every configured choice and every enabled third-party kext against the recipe and target pins.
 func Audit(ctx context.Context, esp, recipe *os.Root, target []byte) error {
 	return AuditWithInherited(ctx, esp, recipe, target, nil)
@@ -138,8 +187,10 @@ func Audit(ctx context.Context, esp, recipe *os.Root, target []byte) error {
 
 // AuditWithInherited is Audit on a shared ESP: INHERITED is the running system's OpenCore
 // configuration the audited one was derived from. A choice already enabled there (Tahoe's own
-// SSDT-ALS0.aml among them) is the person's own, as config-yours.plist's choices are, so it needs
-// no recorded reason and its kext no provenance pin; a choice hao added still needs both.
+// SSDT-ALS0.aml among them, in every category elements keys) is the person's own, as
+// config-yours.plist's choices are, so it needs no recorded reason and its kext no provenance
+// pin; a choice hao or the caller added on top (DummyPowerManagement, the iGPU device path, the
+// generic quirks) still needs its recorded reason, and its kext a pin.
 func AuditWithInherited(ctx context.Context, esp, recipe *os.Root, target, inherited []byte) error {
 	var model overrides
 	if len(target) > 0 {
@@ -156,12 +207,22 @@ func AuditWithInherited(ctx context.Context, esp, recipe *os.Root, target, inher
 	}
 	reasons := map[string]string{}
 	prov := map[string]provenance{}
-	if err := read("config-reasons.json", &reasons); err != nil {
+	if err := json.Unmarshal(embeddedReasons, &reasons); err != nil {
 		return err
 	}
-	if err := read("kext-provenance.json", &prov); err != nil {
+	if err := json.Unmarshal(embeddedProvenance, &prov); err != nil {
 		return err
 	}
+	recipeReasons := map[string]string{}
+	recipeProv := map[string]provenance{}
+	if err := read("config-reasons.json", &recipeReasons); err != nil {
+		return err
+	}
+	if err := read("kext-provenance.json", &recipeProv); err != nil {
+		return err
+	}
+	maps.Copy(reasons, recipeReasons)
+	maps.Copy(prov, recipeProv)
 	maps.Copy(reasons, model.Reasons)
 	maps.Copy(prov, model.Kexts)
 	for k, v := range reasons {

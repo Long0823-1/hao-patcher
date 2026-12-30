@@ -88,7 +88,9 @@ class Composed(unittest.TestCase):
         kext.mkdir(parents=True)
         (kext / 'Info.plist').write_bytes(b'map')
         config = {'Kernel': {'Add': [{'BundlePath': 'USB-Map.kext', 'Enabled': True},
-                                     {'BundlePath': 'Lilu.kext', 'Enabled': True}], 'Quirks': {'ThirdPartyDrives': True}},
+                                     {'BundlePath': 'Lilu.kext', 'Enabled': True}],
+                             'Quirks': {'ThirdPartyDrives': True, 'ExampleQuirk': True}},
+                  'ACPI': {'Add': [{'Path': 'SSDT-EXAMPLE.aml', 'Enabled': True}]},
                   'DeviceProperties': {'Add': {'PciRoot(0x0)/Pci(0x2,0x0)': {}}}, 'Misc': {'Security': {}},
                   'NVRAM': {'Add': {}, 'Delete': {}, 'WriteFlash': True}}
         (esp / 'EFI/OC/config.plist').write_bytes(plistlib.dumps(config))
@@ -97,6 +99,14 @@ class Composed(unittest.TestCase):
         self.assertEqual(data['kext_provenance']['USB-Map.kext']['files']['Contents/Info.plist'],
                          __import__('hashlib').sha256(b'map').hexdigest())
         self.assertNotIn('Lilu.kext', data['kext_provenance'])            # pinned already: its own check applies
+        # _oc_elements keys match the Go audit's: an unknown choice gets a reason under the
+        # audit's key, a choice with a recorded reason (quirk, iGPU device path, WriteFlash)
+        # gets none.
+        self.assertIn('kernel-quirk:ExampleQuirk', data['opencore_reasons'])
+        self.assertIn('acpi:SSDT-EXAMPLE.aml', data['opencore_reasons'])
+        for known in ('kernel-quirk:ThirdPartyDrives', 'device:PciRoot(0x0)/Pci(0x2,0x0)',
+                      'nvram:WriteFlash=True'):
+            self.assertNotIn(known, data['opencore_reasons'])
         nine = json.loads((TOP / 'profiles/mbp92-26B131.json').read_text())
         self.assertEqual(G['unreviewed_base'](nine, esp), {})                # a reviewed target: reviewed reasons only
 
