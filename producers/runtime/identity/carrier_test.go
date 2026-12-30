@@ -80,6 +80,29 @@ func TestArchiveMembers(t *testing.T) {
 	}
 }
 
+// The two build.json forms a codeid_carrier folder can carry: the producer's own and release/build's generic
+// outputs record (a locally built kit). Both must record both hashes, and both together must agree.
+func TestCarrierRecordHashes(t *testing.T) {
+	for _, c := range []struct {
+		name, record, carrier, archive string
+		ok                             bool
+	}{
+		{"producer form", `{"carrier_o":"aa","hao_runtime":{"libhao_codeid_a":"bb"}}`, "aa", "bb", true},
+		{"outputs form", `{"target":"codeid","outputs":{"carrier.o":"aa","libhao_codeid.a":"bb"}}`, "aa", "bb", true},
+		{"both, agreeing", `{"carrier_o":"aa","hao_runtime":{"libhao_codeid_a":"bb"},"outputs":{"carrier.o":"aa","libhao_codeid.a":"bb"}}`, "aa", "bb", true},
+		{"both, disagreeing", `{"carrier_o":"aa","hao_runtime":{"libhao_codeid_a":"bb"},"outputs":{"carrier.o":"cc","libhao_codeid.a":"bb"}}`, "", "", false},
+		{"outputs missing the archive", `{"outputs":{"carrier.o":"aa"}}`, "", "", false},
+		{"producer missing the carrier", `{"hao_runtime":{"libhao_codeid_a":"bb"}}`, "", "", false},
+		{"neither", `{}`, "", "", false},
+		{"not json", `{`, "", "", false},
+	} {
+		carrier, archive, ok := carrierRecordHashes([]byte(c.record))
+		if ok != c.ok || carrier != c.carrier || archive != c.archive {
+			t.Errorf("%s: %q %q %v, want %q %q %v", c.name, carrier, archive, ok, c.carrier, c.archive, c.ok)
+		}
+	}
+}
+
 func TestObjectsMustMatchBuildJSON(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(dir+"/h.c", []byte("int hao_codeid_decide(void) { return 0; }\n"), 0644)
@@ -104,6 +127,20 @@ func TestObjectsMustMatchBuildJSON(t *testing.T) {
 		}
 		os.WriteFile(dir+"/"+name, old, 0644)
 	}
+	// release/build's generic outputs record (a locally built kit) is accepted on the same terms: the hashes
+	// must be recorded and must match the objects.
+	record, _ = json.Marshal(map[string]any{"target": "codeid", "outputs": map[string]any{
+		"carrier.o": sum("carrier.o"), "libhao_codeid.a": sum("libhao_codeid.a")}})
+	os.WriteFile(dir+"/build.json", record, 0644)
+	if err := refusal(func() { n = len(loadObjects(root)) }); err != nil || n != 2 {
+		t.Fatal("outputs form:", n, err)
+	}
+	old, _ := os.ReadFile(dir + "/carrier.o")
+	os.WriteFile(dir+"/carrier.o", append(bytes.Clone(old), 0), 0644)
+	if err := refusal(func() { loadObjects(root) }); err == nil || !strings.Contains(err.Error(), "its build.json records") {
+		t.Fatalf("outputs form with a changed object: %v", err)
+	}
+	os.WriteFile(dir+"/carrier.o", old, 0644)
 	os.WriteFile(dir+"/build.json", []byte("{}"), 0644)
 	if err := refusal(func() { loadObjects(root) }); err == nil {
 		t.Fatal("accepted objects without recorded hashes")

@@ -368,6 +368,9 @@ func (m *maker) take(n string) (string, error) {
 		if err = os.MkdirAll(parent, 0700); err == nil {
 			p = filepath.Join(parent, filepath.Base(r.Path))
 			err = recipe.StageRow(m.ctx, m.Top, r, p, m.count)
+			if err == nil && n == "codeid_carrier" {
+				err = checkCodeIDCarrier(p)
+			}
 		}
 	}
 	m.checkedMu.Lock()
@@ -381,7 +384,19 @@ func (m *maker) take(n string) (string, error) {
 	return p, err
 }
 
+// stage stages row N at DST, and for codeid_carrier also verifies the carrier record the assembly will check
+// when it links the objects, so a kit the assembly would refuse fails at staging instead.
 func (m *maker) stage(n, dst string) error {
+	if err := m.stageRow(n, dst); err != nil {
+		return err
+	}
+	if n == "codeid_carrier" {
+		return checkCodeIDCarrier(dst)
+	}
+	return nil
+}
+
+func (m *maker) stageRow(n, dst string) error {
 	r, err := m.row(n)
 	if err != nil {
 		return err

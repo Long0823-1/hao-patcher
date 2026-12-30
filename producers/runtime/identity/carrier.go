@@ -955,6 +955,40 @@ func (c *carrierCache) link(objects []*object, text [2]uint64) *linked {
 	return out
 }
 
+// carrierRecordHashes is the two objects' hashes as a codeid_carrier build.json records them. Two producers write
+// that file: intel/shims/codeid/codeid's main() writes the producer form {carrier_o, hao_runtime:{libhao_codeid_a}},
+// and release/build's generic record (the path a locally built kit takes) writes {outputs:{carrier.o,
+// libhao_codeid.a}}. Either form is accepted; a file carrying both must agree with itself, and a missing hash is
+// refused either way, so the objects are always checked against a recorded hash before they are linked.
+func carrierRecordHashes(data []byte) (carrier, archive string, ok bool) {
+	var record struct {
+		Carrier string `json:"carrier_o"`
+		Runtime struct {
+			Archive string `json:"libhao_codeid_a"`
+		} `json:"hao_runtime"`
+		Outputs map[string]string `json:"outputs"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return "", "", false
+	}
+	carrier, archive = record.Carrier, record.Runtime.Archive
+	for _, f := range []struct {
+		name string
+		into *string
+	}{{"carrier.o", &carrier}, {"libhao_codeid.a", &archive}} {
+		if got := record.Outputs[f.name]; got != "" {
+			if *f.into != "" && *f.into != got {
+				return "", "", false // the two forms disagree: neither can be trusted
+			}
+			*f.into = got
+		}
+	}
+	if carrier == "" || archive == "" {
+		return "", "", false
+	}
+	return carrier, archive, true
+}
+
 // loadObjects reads carrier.o and the members of libhao_codeid.a from the artifact folder (row codeid_carrier), checked
 // against the hashes its build.json records (the row names a folder, which carries no hash of its own).
 func loadObjects(folder *os.Root) []*object {
@@ -965,20 +999,15 @@ func loadObjects(folder *os.Root) []*object {
 		}
 		return b
 	}
-	var record struct {
-		Carrier string `json:"carrier_o"`
-		Runtime struct {
-			Archive string `json:"libhao_codeid_a"`
-		} `json:"hao_runtime"`
-	}
-	if err := json.Unmarshal(read("build.json"), &record); err != nil || record.Carrier == "" || record.Runtime.Archive == "" {
+	carrierHash, archiveHash, ok := carrierRecordHashes(read("build.json"))
+	if !ok {
 		unsupported("build.json does not record the objects' hashes")
 	}
 	carrier, archive := read("carrier.o"), read("libhao_codeid.a")
 	for _, c := range []struct {
 		name, want string
 		data       []byte
-	}{{"carrier.o", record.Carrier, carrier}, {"libhao_codeid.a", record.Runtime.Archive, archive}} {
+	}{{"carrier.o", carrierHash, carrier}, {"libhao_codeid.a", archiveHash, archive}} {
 		if work.SHA256(c.data) != c.want {
 			unsupported("%s is not the %s its build.json records", under(folder.Name(), c.name), c.name)
 		}
