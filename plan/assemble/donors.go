@@ -73,7 +73,7 @@ func (a *assembler) auditEFI(ctx context.Context, out *os.Root, recipe string) e
 			"esp":     artifact.WrapRoot("esp", out),
 			"reasons": artifact.WrapRoot("reasons", reasons),
 		},
-		Settings: producer.OpenCoreAuditSettings{TargetData: targetData},
+		Settings: producer.OpenCoreAuditSettings{TargetData: targetData, Inherited: a.inheritedOCConfig()},
 	})
 	return err
 }
@@ -938,9 +938,13 @@ func (a *assembler) bootstrap(ctx context.Context, rep *work.Report) error {
 			rep.Item("OpenCore")
 			if a.target.keepESP() {
 				// Container target: the ESP is the disk's existing OpenCore ESP. Copying the kit ESP over it
-				// would break the running system's boot path; the caller backed it up before assembly and
-				// merges the two configurations afterwards. Posts still add what Golden Gate needs.
-				a.cmd.say("ESP merge mode: keeping the existing ESP, not copying the kit ESP")
+				// would break the running system's boot path. The caller prepared EFI/OC-GoldenGate beside
+				// Tahoe's EFI/OC; posts write that directory only (esp_oc.go), and the guard refuses here,
+				// before any ESP write, when it is missing or is Tahoe's own directory.
+				if err := a.guardGoldenGateOC(); err != nil {
+					return err
+				}
+				a.cmd.say("ESP merge mode: keeping the existing ESP, not copying the kit ESP; OpenCore posts write " + goldenGateOCDir + " only")
 			} else if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.config.ESP, a.mounts["esp"])...); err != nil {
 				return err
 			}
@@ -953,6 +957,10 @@ func (a *assembler) bootstrap(ctx context.Context, rep *work.Report) error {
 			})
 			if err != nil {
 				return err
+			}
+			if a.target.keepESP() {
+				// Only Golden Gate's directory is cleaned; Tahoe's side stays as found.
+				filterGoldenGateDelta(res.Delta)
 			}
 			return diskimg.ApplyDelta(ctx, "", esp.Name(), res.Delta, nil, "efi.opencore.drop_appledouble")
 		},
@@ -1339,7 +1347,19 @@ func (a *assembler) exportEFI(ctx context.Context, rep *work.Report) error {
 		return err
 	}
 	payload := filepath.Join(destination, "payload")
-	if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.mounts["esp"], payload)...); err != nil {
+	if a.keepESP() {
+		// Shared ESP: export the Golden Gate OpenCore only, as EFI/OC. The running system's
+		// EFI/OC is neither exported nor audited as Golden Gate's.
+		if err := a.guardGoldenGateOC(); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Join(payload, "EFI"), 0o755); err != nil {
+			return err
+		}
+		if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.goldenGateOCPath(), filepath.Join(payload, filepath.FromSlash(tahoeOCDir)))...); err != nil {
+			return err
+		}
+	} else if err := a.cmd.run(ctx, append(slices.Clone(fatCopy), a.mounts["esp"], payload)...); err != nil {
 		return err
 	}
 	out, err := os.OpenRoot(payload)

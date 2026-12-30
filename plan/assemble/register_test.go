@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/lythka/hao/core/artifact"
+	"github.com/lythka/hao/core/delta"
 	"github.com/lythka/hao/core/producer"
+	"github.com/lythka/hao/core/work"
 )
 
 // Only the test doubles allow substituting a runner. Their dispatch keys stay fixed.
@@ -219,6 +221,43 @@ func registerTestDoubles(reg *producer.Registry) {
 		Family: "cryptex",
 	}, func(context.Context, producer.Request) (producer.Result, error) {
 		return producer.Result{}, nil
+	}))
+
+	// The opencore-generic post as the assembler sees it: reads EFI/OC/config.plist from the esp
+	// view and stages a rewritten config and a kext under EFI/OC (esp_oc_test.go checks where
+	// those land on a shared ESP).
+	register(producer.NewFunc(producer.Spec{
+		Name:        producer.OpOpenCoreGeneric,
+		Family:      "efi",
+		Pure:        true,
+		Reads:       []string{"esp", "recipe"},
+		Writes:      []string{"esp"},
+		PostRecipes: []string{"opencore-generic"},
+	}, func(_ context.Context, req producer.Request) (producer.Result, error) {
+		cfg, err := req.Views["esp"].ReadFile("EFI/OC/config.plist")
+		if err != nil {
+			return producer.Result{}, err
+		}
+		files := map[string][]byte{
+			"EFI/OC/config.plist": append(cfg, []byte("\n<!-- generic -->")...),
+			"EFI/OC/Kexts/VirtualSMC.kext/Contents/MacOS/VirtualSMC": []byte("smc"),
+		}
+		var entries []delta.Entry
+		for rel, body := range files {
+			dst := filepath.Join(req.StageDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return producer.Result{}, err
+			}
+			if err := os.WriteFile(dst, body, 0o644); err != nil {
+				return producer.Result{}, err
+			}
+			entries = append(entries, delta.Entry{Path: rel, Verb: delta.VerbAdded, Patch: "opencore-generic",
+				Status: delta.StatusTested, Reason: "test double", SHA256: work.SHA256(body),
+				Size: int64(len(body)), Mode: "0644"})
+		}
+		d := &delta.Delta{Schema: delta.SchemaVersion, Part: delta.PartEFI, Entries: entries}
+		d.Canonicalize()
+		return producer.Result{Delta: d}, nil
 	}))
 
 	register(producer.NewFunc(producer.Spec{

@@ -142,6 +142,16 @@ func (a *assembler) runPureOp(ctx context.Context, rep *work.Report, op string, 
 			if mnt == "" {
 				return fmt.Errorf("pure producer %s: required mount %q is missing", op, name)
 			}
+			if name == "esp" && a.keepESP() {
+				// Shared ESP: the producer reads EFI/OC as EFI/OC-GoldenGate, never the running
+				// system's configuration (esp_oc.go).
+				viewDir, cleanup, verr := a.espViewDir()
+				if verr != nil {
+					return verr
+				}
+				closers = append(closers, func() error { cleanup(); return nil })
+				mnt = viewDir
+			}
 			if err := addView(name, mnt); err != nil {
 				return err
 			}
@@ -231,6 +241,16 @@ func (a *assembler) runPureOp(ctx context.Context, rep *work.Report, op string, 
 			if stock, serr := a.schema3Stock(res.Delta.Part); serr == nil && stock != nil && a.deltas != nil {
 				a.deltas.AttachStock(stock)
 			}
+			if res.Delta.Part == delta.PartEFI && a.keepESP() {
+				// Shared ESP: staged EFI/OC outputs land in EFI/OC-GoldenGate; a destination
+				// outside EFI/OC refuses the whole delta before anything is applied.
+				if err := a.guardGoldenGateOC(); err != nil {
+					return err
+				}
+				if err := remapESPDelta(res.Delta, stageDir); err != nil {
+					return err
+				}
+			}
 			if err := diskimg.ApplyDelta(pctx, stageDir, mountPath, res.Delta, a.deltas, it.recipe); err != nil {
 				return err
 			}
@@ -238,13 +258,18 @@ func (a *assembler) runPureOp(ctx context.Context, rep *work.Report, op string, 
 				return err
 			}
 			if res.Delta.Part == delta.PartEFI {
+				ocDir := mountPath
 				cfgPath := filepath.Join(mountPath, producer.OpenCoreConfigRel)
+				if a.keepESP() {
+					ocDir = a.goldenGateOCPath()
+					cfgPath = filepath.Join(ocDir, "config.plist")
+				}
 				if _, serr := os.Stat(cfgPath); serr == nil {
 					if err := a.cmd.run(pctx, "plutil", "-lint", cfgPath); err != nil {
 						return err
 					}
 				}
-				if err := diskimg.CleanAppleDouble(pctx, mountPath); err != nil {
+				if err := diskimg.CleanAppleDouble(pctx, ocDir); err != nil {
 					return err
 				}
 			}
@@ -261,7 +286,12 @@ func (a *assembler) runPureOp(ctx context.Context, rep *work.Report, op string, 
 			if err != nil {
 				return err
 			}
-			espView, err := diskimg.OpenReadOnlyView("esp", a.mounts["esp"])
+			espDir, cleanup, err := a.espViewDir()
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			espView, err := diskimg.OpenReadOnlyView("esp", espDir)
 			if err != nil {
 				return err
 			}
@@ -273,7 +303,7 @@ func (a *assembler) runPureOp(ctx context.Context, rep *work.Report, op string, 
 			defer reasonsView.Close()
 			if _, err := producer.Default().Run(pctx, producer.OpOpenCoreAudit, producer.Request{
 				Views:    map[string]artifact.View{"esp": espView, "reasons": reasonsView},
-				Settings: producer.OpenCoreAuditSettings{TargetData: targetData},
+				Settings: producer.OpenCoreAuditSettings{TargetData: targetData, Inherited: a.inheritedOCConfig()},
 			}); err != nil {
 				return err
 			}

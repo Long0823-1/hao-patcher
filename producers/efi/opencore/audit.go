@@ -133,6 +133,14 @@ type overrides struct {
 
 // Audit checks every configured choice and every enabled third-party kext against the recipe and target pins.
 func Audit(ctx context.Context, esp, recipe *os.Root, target []byte) error {
+	return AuditWithInherited(ctx, esp, recipe, target, nil)
+}
+
+// AuditWithInherited is Audit on a shared ESP: INHERITED is the running system's OpenCore
+// configuration the audited one was derived from. A choice already enabled there (Tahoe's own
+// SSDT-ALS0.aml among them) is the person's own, as config-yours.plist's choices are, so it needs
+// no recorded reason and its kext no provenance pin; a choice hao added still needs both.
+func AuditWithInherited(ctx context.Context, esp, recipe *os.Root, target, inherited []byte) error {
 	var model overrides
 	if len(target) > 0 {
 		if err := json.Unmarshal(target, &model); err != nil {
@@ -176,6 +184,17 @@ func Audit(ctx context.Context, esp, recipe *os.Root, target []byte) error {
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if len(inherited) > 0 {
+		var from dict
+		if _, err := plist.Unmarshal(inherited, &from); err != nil {
+			return fmt.Errorf("the inherited OpenCore configuration cannot be read: %w", err)
+		}
+		inheritedChoices, err := elements(from)
+		if err != nil {
+			return fmt.Errorf("the inherited OpenCore configuration cannot be read: %w", err)
+		}
+		maps.Copy(own, inheritedChoices)
 	}
 	generic := model.Generic && section(cfg, "PlatformInfo")["UpdateSMBIOSMode"] == "Create"
 	bundles := map[string]bool{}

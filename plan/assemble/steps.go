@@ -314,6 +314,17 @@ func (a *assembler) posts(ctx context.Context, rep *work.Report) error {
 	for variable, key := range map[string]string{"SYS": "system", "DATA": "data", "PRE": "preboot", "REC": "recovery", "ESP": "esp"} {
 		env[variable] = a.mounts[key]
 	}
+	if a.keepESP() {
+		// Shared ESP: refuse before the first post writes unless EFI/OC-GoldenGate is the
+		// caller's own directory, and give post scripts a shim whose EFI/OC is that directory
+		// (esp_oc.go), so no post can write the running system's EFI/OC.
+		shim, err := a.espShimDir()
+		if err != nil {
+			return err
+		}
+		env["ESP"] = shim
+		a.cmd.say("container target: OpenCore posts write " + goldenGateOCDir + " only; the running system's " + tahoeOCDir + " is untouched")
+	}
 	if err := a.ensureStockBaseline(ctx, "data", delta.PartData); err != nil {
 		return err
 	}

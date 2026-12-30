@@ -221,6 +221,21 @@ func (a *assembler) applySchema3Patch(ctx context.Context, _ *work.Report, p *sc
 	if mountPath == "" {
 		return fmt.Errorf("schema3 patch %s: no mount point for volume %q", p.ID, volKey)
 	}
+	if volKey == "esp" && a.keepESP() {
+		// Shared ESP: the patch's EFI/OC destinations land in EFI/OC-GoldenGate, never in the
+		// running system's EFI/OC (esp_oc.go).
+		if err := a.guardGoldenGateOC(); err != nil {
+			return err
+		}
+		remapped, dropped, err := remapSchema3PatchForGoldenGate(p)
+		if err != nil {
+			return err
+		}
+		for _, dest := range dropped {
+			a.cmd.say(fmt.Sprintf("container target: %s not installed: EFI/BOOT is the running system's boot path", dest))
+		}
+		p = remapped
+	}
 	part := partForVolumeKey(volKey, p)
 	stock, err := a.schema3Stock(part)
 	if err != nil {

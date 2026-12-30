@@ -408,15 +408,15 @@ func Producers(stampFn func(kc, exe []byte, kext string) ([]byte, string, error)
 			if espView == nil || espView.Root() == nil || reasonsView == nil || reasonsView.Root() == nil {
 				return producer.Result{}, errors.New("efi.opencore.audit: read-only esp and reasons views are required")
 			}
-			var targetData []byte
+			var targetData, inherited []byte
 			if req.Settings != nil {
 				as, ok := req.Settings.(producer.OpenCoreAuditSettings)
 				if !ok {
 					return producer.Result{}, fmt.Errorf("efi.opencore.audit: expected OpenCoreAuditSettings, got %T", req.Settings)
 				}
-				targetData = as.TargetData
+				targetData, inherited = as.TargetData, as.Inherited
 			}
-			return producer.Result{}, Audit(ctx, espView.Root(), reasonsView.Root(), targetData)
+			return producer.Result{}, AuditWithInherited(ctx, espView.Root(), reasonsView.Root(), targetData, inherited)
 		}),
 		producer.NewFunc(producer.Spec{
 			Name:    producer.OpOpenCoreDropAppleDbl,

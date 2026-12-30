@@ -253,6 +253,10 @@ type AOTInstallSettings struct {
 // OpenCoreAuditSettings carries pure read-only settings for OpOpenCoreAudit (no mutable *os.Root).
 type OpenCoreAuditSettings struct {
 	TargetData []byte
+	// Inherited is the running system's OpenCore configuration on a shared ESP (a container
+	// target), as plist bytes: choices already enabled there are the person's own, inherited by
+	// the Golden Gate configuration, and need no recorded reason. Nil on hao's own ESP.
+	Inherited []byte
 }
 
 // KDKCheckSettings holds typed inputs for pure OpDonorKDKCheck.

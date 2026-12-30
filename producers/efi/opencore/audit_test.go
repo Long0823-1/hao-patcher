@@ -104,3 +104,51 @@ func TestPinnedKextAudit(t *testing.T) {
 		t.Fatalf("Audit failed after DropAppleDouble: %v", err)
 	}
 }
+
+// On a shared ESP the Golden Gate configuration is derived from Tahoe's: an SSDT Tahoe already
+// enables (SSDT-ALS0.aml) is inherited and needs no recorded reason, while one hao alone enabled
+// still does.
+func TestAuditInheritedChoices(t *testing.T) {
+	dir := t.TempDir()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	cfgWith := func(ssdt string) []byte {
+		return []byte(`<plist version="1.0"><dict><key>ACPI</key><dict><key>Add</key><array>` +
+			`<dict><key>Enabled</key><true/><key>Path</key><string>` + ssdt + `</string></dict>` +
+			`</array></dict></dict></plist>`)
+	}
+	if err = r.MkdirAll(filepath.Dir(Config), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.WriteFile(Config, cfgWith("SSDT-ALS0.aml"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.WriteFile("config-reasons.json", []byte(`{"nvram:WriteFlash=None":"default"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.WriteFile("kext-provenance.json", []byte(`{}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Without the inherited configuration the ALS0 choice is unexplained.
+	if err = Audit(context.Background(), r, r, nil); err == nil ||
+		!strings.Contains(err.Error(), "no applicable recorded reason for acpi:SSDT-ALS0.aml") {
+		t.Fatalf("unexplained ALS0: %v", err)
+	}
+	// Inherited from Tahoe's configuration: the person's own choice, no reason needed.
+	if err = AuditWithInherited(context.Background(), r, r, nil, cfgWith("SSDT-ALS0.aml")); err != nil {
+		t.Fatalf("inherited ALS0: %v", err)
+	}
+	// A different SSDT in Tahoe's configuration does not explain this one.
+	if err = AuditWithInherited(context.Background(), r, r, nil, cfgWith("SSDT-EC.aml")); err == nil ||
+		!strings.Contains(err.Error(), "acpi:SSDT-ALS0.aml") {
+		t.Fatalf("unrelated inherited SSDT: %v", err)
+	}
+	// An unreadable inherited configuration is an error, not a silent exemption.
+	if err = AuditWithInherited(context.Background(), r, r, nil, []byte("not a plist")); err == nil ||
+		!strings.Contains(err.Error(), "inherited OpenCore configuration") {
+		t.Fatalf("unreadable inherited: %v", err)
+	}
+}
